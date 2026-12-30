@@ -27,6 +27,13 @@ fn main() {
         return;
     }
 
+    // rt-poc send-result <tcid> <sandbox_id|-> <text...>  补发/排障
+    if args.len() > 4 && args[1] == "send-result" {
+        let text = args[4..].join(" ");
+        rtpoc::devlink::probe_result(&args[2], &args[3], &text);
+        return;
+    }
+
     let devlink_on = std::env::var("RT_DEVLINK")
         .map(|v| v == "1" || v == "true")
         .unwrap_or(false);
@@ -40,6 +47,7 @@ fn main() {
          设备执行模式：  RT_DEVLINK=1 RT_HOME={} rt-poc\n\
          查设备表：      rt-poc devices [--json]
          撤销设备控制权：rt-poc remove-device <设备名|device_id>\n\
+         补发工具结果：  rt-poc send-result <tcid> <sandbox_id|-> <text...>\n\
          签名服务（需 sign 特性构建）：  rt-poc-sign",
         rtpoc::platform::home_str()
     );

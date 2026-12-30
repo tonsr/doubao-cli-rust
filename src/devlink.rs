@@ -407,11 +407,6 @@ fn upload_result(tcid: &str, name: &str, out: &str, err: &str, rc: i32, cmd: i64
             return;
         }
     }
-    let sid = sandbox_id();
-    if sid.is_empty() {
-        log(&format!("!!! 无 sandbox_id，跳过 tcid={tcid}"));
-        return;
-    }
     let tr = json!({
         "id": tcid,
         "name": if name.is_empty() {"Bash"} else {name},
@@ -421,6 +416,39 @@ fn upload_result(tcid: &str, name: &str, out: &str, err: &str, rc: i32, cmd: i64
         "exit_code": rc,
         "is_error": rc != 0
     });
+    let sid = sandbox_id();
+    if sid.is_empty() {
+        // 有些 6002（设备探测/工作台发起的）不带 sandbox_id；之前直接跳过，客户端会一直等结果。
+        log(&format!("!!! 无 sandbox_id，改走无沙箱上报 tcid={tcid}"));
+        let r = api(
+            "/alice/office/tool_local/upload_tool_call_result",
+            &json!({"tool_result": tr, "device_id": dev()}),
+            25,
+        );
+        log(&format!(
+            "<<< tool_result(no-sandbox) -> {}",
+            r.to_string().chars().take(160).collect::<String>()
+        ));
+        if ok_code(&r) {
+            log("<<< tool_result(no-sandbox) 成功");
+            return;
+        }
+        let cr = json!({
+            "id": tcid,
+            "code": if rc == 0 {0} else {1},
+            "result": json!({"output": text}).to_string()
+        });
+        let r2 = api(
+            "/alice/office/tool_local/upload_command_result",
+            &json!({"device_id": dev(), "command_result": cr}),
+            25,
+        );
+        log(&format!(
+            "<<< cmd_result(no-sandbox) -> {}",
+            r2.to_string().chars().take(160).collect::<String>()
+        ));
+        return;
+    }
     let r = api(
         "/alice/office/tool_local/upload_tool_call_result",
         &json!({"sandbox_id": sid, "tool_result": tr, "device_id": dev()}),
@@ -1128,4 +1156,41 @@ pub fn remove_device(target: &str) {
         Err(e) => eprintln!("== 复查失败：{e}"),
     }
     println!("== 说明：这是撤权不是物理删档；档案仍在，all_devices 里照样能看到 {tname}");
+}
+
+/// 排障子命令：按三种路径尝试上报一条 tool_result，打印每个返回。
+/// `rt-poc send-result <tcid> <sandbox_id|-> <text...>`
+pub fn probe_result(tcid: &str, sandbox: &str, text: &str) {
+    dev_setup_for_cli();
+    let tr = json!({
+        "id": tcid,
+        "name": "Bash",
+        "tool_call_id": tcid,
+        "content": [{"type": "text", "text": text}],
+        "is_skip": false,
+        "exit_code": 0,
+        "is_error": false
+    });
+    println!("device_id = {}", dev());
+    if sandbox != "-" && !sandbox.is_empty() {
+        let r = api(
+            "/alice/office/tool_local/upload_tool_call_result",
+            &json!({"sandbox_id": sandbox, "tool_result": tr, "device_id": dev()}),
+            25,
+        );
+        println!("A 带 sandbox_id -> {}", r.to_string().chars().take(400).collect::<String>());
+    }
+    let r = api(
+        "/alice/office/tool_local/upload_tool_call_result",
+        &json!({"tool_result": tr, "device_id": dev()}),
+        25,
+    );
+    println!("B 无 sandbox_id -> {}", r.to_string().chars().take(400).collect::<String>());
+    let cr = json!({"id": tcid, "code": 0, "result": json!({"output": text}).to_string()});
+    let r = api(
+        "/alice/office/tool_local/upload_command_result",
+        &json!({"device_id": dev(), "command_result": cr}),
+        25,
+    );
+    println!("C upload_command_result -> {}", r.to_string().chars().take(400).collect::<String>());
 }
