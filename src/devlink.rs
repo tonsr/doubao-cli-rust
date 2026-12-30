@@ -575,12 +575,96 @@ fn process_tool(node: &Value, cmd: i64) {
     let (rc, out, err) = if !cmdline.is_empty() {
         run_sh(&cmdline)
     } else if name == "local.workspace.apply" {
-        let path = input
-            .get("path")
+        let raw = input
+            .get("workspace")
+            .and_then(|w| w.get("root"))
             .and_then(|x| x.as_str())
+            .or_else(|| input.get("path").and_then(|x| x.as_str()))
             .unwrap_or(platform::paths().home);
-        let _ = std::fs::create_dir_all(path);
-        (0, format!("workspace ok: {path}"), String::new())
+        // 客户端可能下发 Windows 路径（C:\...），设备侧不能照string建目录，映射到本地工作区
+        let root: String = if raw.starts_with('/') {
+            raw.to_string()
+        } else {
+            let sid = input
+                .get("workspace")
+                .and_then(|w| w.get("session_id"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("default");
+            format!("{}/rt-poc-workspace/{}", platform::paths().home, sid)
+        };
+        let base = std::path::Path::new(&root);
+        let _ = std::fs::create_dir_all(base);
+        let mut done = 0usize;
+        let mut fail = 0usize;
+        if let Some(ops) = input.get("operations").and_then(|o| o.as_array()) {
+            for op in ops {
+                let ty = op.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                let rel = op.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                if rel.is_empty() {
+                    continue;
+                }
+                let fp = base.join(rel.trim_start_matches('/'));
+                let ok = match ty {
+                    "ensure_dir" => std::fs::create_dir_all(&fp).is_ok(),
+                    "ensure_file" => {
+                        if let Some(parent) = fp.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if fp.exists() {
+                            true
+                        } else {
+                            std::fs::File::create(&fp).is_ok()
+                        }
+                    }
+                    "write_file" => {
+                        if let Some(parent) = fp.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let content = op.get("content").and_then(|x| x.as_str()).unwrap_or("");
+                        let append = op.get("mode").and_then(|x| x.as_str()) == Some("append");
+                        let mut o = std::fs::OpenOptions::new();
+                        o.create(true).write(true);
+                        if append {
+                            o.append(true);
+                        } else {
+                            o.truncate(true);
+                        }
+                        use std::io::Write;
+                        o.open(&fp)
+                            .and_then(|mut f| f.write_all(content.as_bytes()))
+                            .is_ok()
+                    }
+                    _ => true,
+                };
+                if ok {
+                    done += 1;
+                } else {
+                    fail += 1;
+                    log(&format!("!!! workspace op 失败 type={ty} path={rel}"));
+                }
+            }
+        }
+        (0, format!("workspace ok: {root} ops={done} fail={fail}"), String::new())
+    } else if name == "sandbox" {
+        let t = input.get("type").and_then(|x| x.as_i64()).unwrap_or(0);
+        let rel = input
+            .get("release")
+            .and_then(|r| r.get("sandbox_id"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        if t == 3 || !rel.is_empty() {
+            if !rel.is_empty() {
+                let c = ctx();
+                let mut g = c.sandbox.lock().unwrap_or_else(|e| e.into_inner());
+                if *g == rel {
+                    *g = String::new();
+                }
+            }
+            (0, format!("sandbox released: {rel}"), String::new())
+        } else {
+            (0, format!("(sandbox op type={t} 未实现)"), String::new())
+        }
     } else {
         (0, format!("(unsupported tool: {name})"), String::new())
     };
