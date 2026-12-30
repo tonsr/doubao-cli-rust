@@ -31,7 +31,7 @@ POST https://api-normal.doubao.com/service/2/desktop/device_register/
 ```
 POST https://www.doubao.com/alice/dispatch/report_device?<apiq>
 Cookie: <ck.txt 内容>
-User-Agent: <ua.txt 内容>
+User-Agent: doubao-cli/2.42.1 (<os>; <arch>)   # 默认按平台生成；RT_UA 覆盖，RT_UA_FILE=1 才读 ua.txt
 ```
 
 `<apiq>` 就是 `apiq.txt` 的内容（形如 `device_id=...&fp=verify_...&aid=1072024&...`）。

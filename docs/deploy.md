@@ -13,7 +13,7 @@
     ├── dev.txt
     ├── apiq.txt
     ├── ck.txt
-    ├── ua.txt
+    ├── ua.txt（可选，默认按平台自动生成 UA，不再必填）
     └── devname.txt
 ```
 
@@ -73,7 +73,7 @@ journalctl -u rt-poc -f
 adb push rt-poc /data/local/tmp/rt-poc4
 adb shell "chmod 755 /data/local/tmp/rt-poc4"
 adb shell "mkdir -p /data/local/tmp/devlink"
-adb push dev.txt apiq.txt ck.txt ua.txt devname.txt /data/local/tmp/devlink/
+adb push dev.txt apiq.txt ck.txt ua.txt（可选，默认按平台自动生成 UA，不再必填） devname.txt /data/local/tmp/devlink/
 adb shell "cd /data/local/tmp && RT_HOME=/data/local/tmp RT_DEVLINK=1 nohup ./rt-poc4 > /data/local/tmp/rt.log 2>&1 &"
 ```
 
