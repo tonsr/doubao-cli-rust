@@ -57,7 +57,7 @@ wget -O /tmp/i.sh <url> && sh /tmp/i.sh
 5. **二进制写入不能用 `printf '%s' "$B64"`**，1M+ 会 `Argument list too long`（`/system/bin/printf` 是外部命令）。必须 `base64 -d > file <<'B7'` 走 stdin。
 6. **二进制按 OS+架构分**：Android 构建的 interpreter 是 `/system/bin/linker`，Linux aarch64 不能混用。
 7. **脚本内嵌 ck = 账号凭证**，外传等于账号被控，别放公开位置。
-8. 同目录多实例会互抢写 `dev.txt`，必须单实例保护；`pgrep` 在 Android toybox 不可靠，用 `ps -ef | grep`。
+8. 同目录多实例会互抢写 `dev.txt`，必须单实例保护。**Android 上 `ps -ef` 会把进程名截断成 `rt-poc`，拿完整路径去 grep 一个都匹配不到，单实例保护等于失效**——必须遍历 `/proc/<pid>/exe` 做 readlink 比对；二进制被覆盖后 exe 会带 ` (deleted)` 后缀，用 `case` 前缀匹配而不是等值比较。
 9. ck 会过期（报 `710012001 登录已过期`），必须回到能跑官方 CLI 的机器重新登录刷新，再重新生成脚本。
 
 ## 验收与清理

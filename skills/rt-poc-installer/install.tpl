@@ -48,9 +48,12 @@ fi
 
 if [ "$UNINSTALL" = 1 ]; then
   echo "[*] 停止 $ROOT"
-  if [ "$IS_ANDROID" = 1 ]; then
-    for p in $(ps -ef | grep "$ROOT/rt-poc" | grep -v grep | awk '{print $2}'); do kill -9 $p 2>/dev/null; done
-  else
+  for pid in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
+    [ "$pid" = "$$" ] && continue
+    ex=$(readlink /proc/$pid/exe 2>/dev/null) || continue
+    case "$ex" in *"$ROOT/rt-poc"*) kill -9 "$pid" 2>/dev/null;; esac
+  done
+  if [ "$IS_ANDROID" = 0 ]; then
     systemctl stop rt-poc 2>/dev/null
     systemctl disable rt-poc 2>/dev/null
     rm -f /etc/systemd/system/rt-poc.service
@@ -106,13 +109,15 @@ fi
 [ -s "$DL/ua.txt" ] || echo "doubao-cli/2.42.1 (android; armv7)" > "$DL/ua.txt"
 echo "      设备名=$(cat "$DL/devname.txt")  UA=$(cat "$DL/ua.txt")"
 
-echo "[3/5] 单实例保护"
-if [ "$IS_ANDROID" = 1 ]; then
-  for p in $(ps -ef | grep "$ROOT/rt-poc" | grep -v grep | awk '{print $2}'); do kill -9 $p 2>/dev/null; done
-else
-  systemctl stop rt-poc 2>/dev/null
-  pkill -f "$ROOT/rt-poc" 2>/dev/null
-fi
+echo "[3/5] 单实例保护（按 /proc/<pid>/exe 精确匹配，躲开 Android ps 截断）"
+for pid in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
+  [ "$pid" = "$$" ] && continue
+  ex=$(readlink /proc/$pid/exe 2>/dev/null) || continue
+  case "$ex" in
+    *"$ROOT/rt-poc"*) kill -9 "$pid" 2>/dev/null;;
+  esac
+done
+if [ "$IS_ANDROID" = 0 ]; then systemctl stop rt-poc 2>/dev/null; fi
 sleep 1
 
 echo "[4/5] 启动"
