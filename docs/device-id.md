@@ -130,9 +130,17 @@ RT_DEVLINK=1 rt-poc devices        # 打印本地台账 + 服务端设备表
 
 ## 六、清理与回收
 
-- 旧设备不想留：调 `device/remove`（按 device_id 删），或直接在客户端里移除设备。
-- 删完再查 `all_devices_v2`，确认那台 `device_id` 不在了，避免「幽灵设备」占着名字。
-- 重装机器时，`dev.txt` 可以直接复用（同一个 device_id 换硬件没关系），但要保证**同一时刻只有一个进程连 WS**，
+```bash
+rt-poc devices                        # 先看有哪些，确认 device_id 和 device_name
+rt-poc remove-device doubao-cli-41     # 撤销控制权（不是物理删档）
+```
+
+- `device/remove` 是**撤销控制权**：`enable_control` true → false，档案仍在，`device/detail` 还能查到，
+  `all_devices` 里也照样列出。dispatch 侧没有物理删档的接口（`device/delete`、`delete_device` 等全 0 命中）。
+- 不能删自己：服务端回 `710010202 current computer cannot be removed`，所以发起方得是另一台设备。
+- 带 `pc_uuid` 必须与目标设备一致，否则 `710010202`；不带反而最稳（本工具不传）。
+- 残留设备无害化做法：`device_name` 改成 `zz-retired-*` + `enable_control=false`，别指望它从列表消失。
+- 重装机器时 `dev.txt` 可以直接复用（同一 device_id 换硬件没关系），但要保证**同一时刻只有一个进程连 WS**，
   两个进程抢同一条连接会让服务端状态每 3 秒翻转一次（`online_1` / `online_0`）。
 
 ## 七、边界

@@ -973,3 +973,141 @@ pub fn print_devices(json_mode: bool) {
         eprintln!("!! 设备表获取失败（检查 /root/devlink/ck.txt 与 apiq.txt）");
     }
 }
+
+// ============ rt-poc remove-device：撤销设备控制权 ============
+//
+// POST /alice/dispatch/device/remove
+//   body {"target_app_id":1072024,"target_device_id":"<id>","device_class":2}
+// 语义（已实测）：把目标设备的 enable_control 从 true 改成 false，**不物理删除档案**，
+// device/detail 仍能查到，all_devices 里也还在。
+// 限制：发起方不能是目标自己（服务端回 710010202 current computer cannot be removed），
+//      所以 query 用本机 device_id，目标放 body。
+//      带 pc_uuid 时必须与目标自己的 pc_uuid 一致，否则 710010202；这里不传。
+
+fn dstr(d: &Value, k: &str) -> String {
+    d.get(k)
+        .and_then(|x| x.as_str())
+        .map(|x| x.to_string())
+        .unwrap_or_default()
+}
+
+fn dbool(d: &Value, k: &str) -> Option<bool> {
+    d.get(k).and_then(|x| x.as_bool())
+}
+
+/// 在设备表里按名字或 id 找目标，返回 (device_id, device_name, is_online, enable_control)
+fn find_device(target: &str) -> Option<(String, String, Option<bool>, Option<bool>)> {
+    let c = ctx();
+    let pq = apiq_with_dev(dev());
+    for path in ["/alice/dispatch/all_devices_v2", "/alice/dispatch/all_devices"] {
+        let url = format!("{path}?{pq}&include_self=true&aggregate_by_pc_uuid=false&device_classes=2");
+        let txt = match wss::https_get(API_HOST, &url, &c.ck, &c.ua, 25) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("[{path}] ERR {e}");
+                continue;
+            }
+        };
+        let v: Value = match serde_json::from_str(txt.trim()) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let arr = v
+            .pointer("/data/devices")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut hits: Vec<&Value> = Vec::new();
+        for d in &arr {
+            if dstr(d, "device_id") == target || dstr(d, "device_name") == target {
+                hits.push(d);
+            }
+        }
+        if hits.is_empty() {
+            continue;
+        }
+        if hits.len() > 1 {
+            eprintln!("!! 命中 {} 台同名/同 id 设备，取第一台：", hits.len());
+            for h in &hits {
+                eprintln!("   {} {}", dstr(h, "device_id"), dstr(h, "device_name"));
+            }
+        }
+        let d = hits[0];
+        return Some((
+            dstr(d, "device_id"),
+            dstr(d, "device_name"),
+            dbool(d, "is_online"),
+            dbool(d, "enable_control"),
+        ));
+    }
+    None
+}
+
+/// rt-poc remove-device <名字|device_id>
+pub fn remove_device(target: &str) {
+    dev_setup_for_cli();
+    let me = dev().to_string();
+    if target.trim().is_empty() {
+        eprintln!("用法：rt-poc remove-device <设备名|device_id> [--force]");
+        return;
+    }
+    if target == me {
+        eprintln!("!! 不能移除自己（本机 device_id={me}）；服务端也会回 710010202 current computer cannot be removed");
+        return;
+    }
+
+    let (tid, tname, tonline, tctrl) = match find_device(target) {
+        Some(x) => x,
+        None => {
+            eprintln!("!! 设备表里找不到 {target}（跑 rt-poc devices 看列表）");
+            return;
+        }
+    };
+    if tid == me {
+        eprintln!("!! 目标解析到自己（{me}），拒绝执行");
+        return;
+    }
+    println!(
+        "== 目标 device_id={tid} name={tname} online={:?} enable_control={:?}",
+        tonline, tctrl
+    );
+
+    let body = json!({
+        "target_app_id": APP,
+        "target_device_id": tid,
+        "device_class": 2
+    });
+    let r = api("/alice/dispatch/device/remove", &body, 25);
+    println!("== remove → {}", serde_json::to_string(&r).unwrap_or_default());
+
+    let ok = r.get("code").and_then(|x| x.as_i64()) == Some(0);
+    if !ok {
+        eprintln!("!! 撤销失败，见上面的返回");
+        return;
+    }
+
+    // 复查：detail 需要 device_class
+    let url = format!(
+        "/alice/dispatch/device/detail?{}&target_device_id={}&device_class=2&target_app_id={}",
+        apiq_with_dev(&me),
+        tid,
+        APP
+    );
+    let c = ctx();
+    match wss::https_get(API_HOST, &url, &c.ck, &c.ua, 25) {
+        Ok(txt) => {
+            if let Ok(v) = serde_json::from_str::<Value>(txt.trim()) {
+                let d = v.get("data").cloned().unwrap_or(Value::Null);
+                println!(
+                    "== 复查 detail: exists={} authorized={:?} enable_control={:?} is_online={:?}",
+                    !d.is_null(),
+                    dbool(&d, "authorized"),
+                    dbool(&d, "enable_control"),
+                    dbool(&d, "is_online")
+                );
+            }
+        }
+        Err(e) => eprintln!("== 复查失败：{e}"),
+    }
+    println!("== 说明：这是撤权不是物理删档；档案仍在，all_devices 里照样能看到 {tname}");
+}

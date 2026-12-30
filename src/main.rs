@@ -14,6 +14,19 @@ fn main() {
         return;
     }
 
+    // rt-poc remove-device <名字|id> 或 rt-poc --remove-device <名字|id>
+    let rm_target = if args.len() > 2 && args[1] == "remove-device" {
+        Some(args[2].clone())
+    } else if args.len() > 2 && args[1] == "--remove-device" {
+        Some(args[2].clone())
+    } else {
+        None
+    };
+    if let Some(t) = rm_target {
+        rtpoc::devlink::remove_device(&t);
+        return;
+    }
+
     let devlink_on = std::env::var("RT_DEVLINK")
         .map(|v| v == "1" || v == "true")
         .unwrap_or(false);
@@ -25,7 +38,8 @@ fn main() {
     eprintln!(
         "[rt-poc] 未设置 RT_DEVLINK=1。\n\
          设备执行模式：  RT_DEVLINK=1 RT_HOME={} rt-poc\n\
-         查设备表：      rt-poc devices [--json]\n\
+         查设备表：      rt-poc devices [--json]
+         撤销设备控制权：rt-poc remove-device <设备名|device_id>\n\
          签名服务（需 sign 特性构建）：  rt-poc-sign",
         rtpoc::platform::home_str()
     );

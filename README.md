@@ -83,6 +83,20 @@ RT_HOME=$HOME RT_DEVLINK=1 ./target/release/rt-poc
 | `devlink.log` | 自动 | 运行日志 |
 | `devices.tsv` | 自动 | 设备表台账 |
 
+## 子命令
+
+```bash
+rt-poc devices [--json]              # 查设备表（本地台账 + 服务端 all_devices_v2/all_devices）
+rt-poc remove-device <名字|device_id> # 撤销设备控制权（device/remove）
+rt-poc --remove-device <名字|device_id>  # 同上，长参数写法
+```
+
+`remove-device` 的语义是**撤权不是物理删档**：服务端把目标设备的 `enable_control` 从 true 改成 false，
+`device/detail` 仍能查到、`all_devices` 里也还在。两条硬限制：
+
+- 不能移除自己（服务端回 `710010202 current computer cannot be removed`），所以发起方必须是另一台设备；
+- 带 `pc_uuid` 时它必须与目标设备自己的 `pc_uuid` 一致，否则 `710010202`，本工具不传这个字段。
+
 ## 两种二进制
 
 | 二进制 | 平台 | 作用 |
@@ -127,6 +141,8 @@ docker logs -f rt-poc        # 看到 "WS 已连接" 就成了
 | 有日志但 `launch` 没回 key | cookie 过期，重新登录过账号 |
 | 设备名重复/混乱 | 多台共用 `devname.txt` 默认值，给每台写不同名字 |
 | 官方 CLI 注册报「设备注册失败：stage=3 error=11」 | 同一出口上还有别的设备在线，先停掉再注册 |
+| `remove-device` 报 `710010202 current computer cannot be removed` | 目标就是本机，换一台设备视角发起 |
+| `remove-device` 报 `710010202 pc_uuid does not match` | 别传 pc_uuid（本工具默认不传） |
 | `invalid peer certificate: UnknownIssuer` | 出口有 TLS 中间人网关（如 `alb-outbound-gateway CA`），设 `RT_CA_FILE=/etc/ssl/certs/ca-certificates.crt` 或网关根证书 |
 
 ## 目录结构
