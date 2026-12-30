@@ -169,7 +169,7 @@ src/bin/sign.rs  内嵌 QuickJS 签名服务（sign 特性）
 
 不想读文档、不想敲命令，直接把这句话丢给豆包：
 
-> 帮我装这个技能 https://raw.githubusercontent.com/tonsr/doubao-cli-rust/refs/heads/main/skills/rt-poc-installer/SKILL.md
+> 帮我装这个技能 https://raw.githubusercontent.com/tonsr/doubao-cli-rust/HEAD/skills/rt-poc-installer/SKILL.md
 
 豆包读完 `skills.md` 会自己把技能落到本地。之后你只要说：
 

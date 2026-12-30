@@ -11,7 +11,7 @@ description: 把 rt-poc 设备执行器装到一台机器上——在云电脑�
 
 ```sh
 mkdir -p ~/.user_skills/rt-poc-installer && cd ~/.user_skills/rt-poc-installer
-B=https://raw.githubusercontent.com/tonsr/doubao-cli-rust/refs/heads/main/skills/rt-poc-installer
+B=https://raw.githubusercontent.com/tonsr/doubao-cli-rust/HEAD/skills/rt-poc-installer
 for f in SKILL.md install.tpl gen-install.py; do curl -fsSL "$B/$f" -O; done
 ls -l
 ```
