@@ -140,3 +140,36 @@ pub fn paths() -> &'static Paths {
         }
     })
 }
+
+/// 设备上报用的 `(os_name, os_version)`，取自运行机器自身，不写死。
+/// Android 的内核也是 Linux，但对外要报 Android + 系统版本，否则客户端里显示成宿主机的内核号。
+pub fn os_info() -> (String, String) {
+    if cfg!(target_os = "android") {
+        let (rc, out, _) = run_command("getprop ro.build.version.release", None);
+        let rel = out.trim().to_string();
+        if rc == 0 && !rel.is_empty() {
+            return ("Android".to_string(), rel);
+        }
+        return ("Android".to_string(), kernel_release());
+    }
+    if cfg!(windows) {
+        let (_, out, _) = run_command("ver", None);
+        let v = out
+            .split(|c: char| c == '[' || c == ']' || c.is_whitespace())
+            .find(|t| t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))
+            .unwrap_or("")
+            .to_string();
+        return ("Windows".to_string(), v);
+    }
+    if cfg!(target_os = "macos") {
+        let (_, out, _) = run_command("uname -r", None);
+        return ("macOS".to_string(), out.trim().to_string());
+    }
+    ("Linux".to_string(), kernel_release())
+}
+
+fn kernel_release() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}

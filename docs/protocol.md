@@ -43,8 +43,8 @@ User-Agent: <ua.txt 内容>
 {
   "device_name": "rt-poc-41",
   "device_type": "pc",
-  "os_name": "Linux",
-  "os_version": "6.12.120",
+  "os_name": "Linux",          // Android 上必须是 "Android"，否则客户端显示宿主内核号
+  "os_version": "6.12.120",    // 本机真实内核；Android 取 getprop ro.build.version.release
   "pc_version": "2.42.1",
   "supported_req_cmds": [100, 200, 600, 2000, 3000, 4000, 5000, 5001, 5002, 5003, 5004,
                          6000, 6001, 6002, 6003, 6004, 6005, 10000, 11000, 11002],

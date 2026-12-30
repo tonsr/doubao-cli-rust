@@ -207,7 +207,7 @@ fn report_device(d: &str) -> Value {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "dfbbd07a2d034f70873b3cc5dce10281".to_string());
+        .unwrap_or_default();
     let devname = std::fs::read_to_string(&platform::paths().devname)
         .ok()
         .map(|s| s.trim().to_string())
@@ -219,11 +219,12 @@ fn report_device(d: &str) -> Value {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "doubao-cli".to_string())
         });
+    let (os_name, os_version) = platform::os_info();
     let body = json!({
         "device_name": devname,
         "device_type": "pc",
-        "os_name": "Linux",
-        "os_version": "6.12.120",
+        "os_name": os_name,
+        "os_version": os_version,
         "pc_version": "2.42.1",
         "supported_req_cmds": [100, 200, 600, 2000, 3000, 4000, 5000, 5001, 5002, 5003, 5004,
                                6000, 6001, 6002, 6003, 6004, 6005, 10000, 11000, 11002],
