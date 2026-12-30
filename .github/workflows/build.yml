@@ -3,8 +3,12 @@ name: build
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -86,8 +90,8 @@ jobs:
       - name: 构建（默认不含内嵌 QuickJS）
         run: cargo build --release --bin rt-poc --target ${{ matrix.target }}
 
-      - name: 构建签名服务（仅 Linux/macOS）
-        if: matrix.name == 'linux-x86_64' || startsWith(matrix.name, 'macos')
+      - name: 构建签名服务（Linux/Android/macOS）
+        if: matrix.name == 'linux-x86_64' || matrix.name == 'linux-aarch64' || matrix.android || startsWith(matrix.name, 'macos')
         run: cargo build --release --bin rt-poc-sign --features sign --target ${{ matrix.target }}
 
       - name: 打包产物
@@ -107,3 +111,31 @@ jobs:
           name: ${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
+
+  release:
+    name: 发布 Release（tag 触发）
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 列出资产
+        run: ls -lh dist
+
+      - name: 创建 / 更新 Release 并挂资产
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="$GITHUB_REF_NAME"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "$TAG" \
+              --notes "预编译产物：rt-poc-* 为纯设备执行器，rt-poc-sign-* 为二合一（设备保活 + 本地 HTTP API）。用法见 README。"
+          fi

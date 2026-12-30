@@ -196,15 +196,19 @@ rt-poc-sign status       # device_id / api / exec / pid / listen / dir
 
 ### 下载（GitHub Release）
 
-从 `v1.3.3` 起每个 tag 都挂预编译产物：
+每个 `v*` tag 推送后，CI（`.github/workflows/build.yml`）自动编译并建 Release，挂全部产物：
 
-| 文件 | 平台 |
-|---|---|
-| `rt-poc-sign-linux-aarch64` | Linux/Android arm64（Armbian .41、多数 arm64 盒子） |
-| `rt-poc-sign-linux-armv7` | Android armv7（E900V22C 这类老 TV 盒子） |
-| `rt-poc-sign-linux-x86_64` | x86_64 Linux / 云主机 |
+| 文件 | 平台 | 说明 |
+|---|---|---|
+| `rt-poc-sign-linux-aarch64` | Linux arm64（Armbian 老登 .41 等） | 二合一 glibc |
+| `rt-poc-sign-linux-x86_64` | x86_64 Linux / 云主机 | 二合一 glibc |
+| `rt-poc-sign-android-armv7` | Android armv7（E900V22C 这类 TV 盒子） | 二合一 bionic |
+| `rt-poc-sign-android-arm64` | Android arm64 | 二合一 bionic |
+| `rt-poc-sign-macos-*` | macOS x86_64 / arm64 | 二合一 |
+| `rt-poc-<platform>` | 全平台 | 纯设备执行器（不含 HTTP API / QuickJS） |
 
 ```bash
+# 以 arm64 二合一版本为例
 curl -L -o rt-poc-sign \
   https://github.com/tonsr/doubao-cli-rust/releases/latest/download/rt-poc-sign-linux-aarch64
 chmod +x rt-poc-sign
