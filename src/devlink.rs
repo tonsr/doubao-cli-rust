@@ -162,7 +162,18 @@ fn ctx() -> &'static Ctx {
         Ctx {
             ck: rd(&platform::paths().ck),
             apiq: rd(&platform::paths().apiq),
-            ua: rd(&platform::paths().ua),
+            ua: std::env::var("RT_UA")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| {
+                    if std::env::var("RT_UA_FILE").map(|v| !v.is_empty()).unwrap_or(false) {
+                        let t = rd(&platform::paths().ua);
+                        if t.is_empty() { None } else { Some(t) }
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(platform::ua),
             sandbox: Mutex::new(String::new()),
             agent: Mutex::new(String::new()),
             cursor: Mutex::new(HashMap::new()),

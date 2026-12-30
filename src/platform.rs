@@ -173,3 +173,28 @@ fn kernel_release() -> String {
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
 }
+
+/// 默认 UA。官方是 `doubao-cli/2.42.1 (linux; aarch64)` 这种形状，按运行机实际平台生成。
+pub fn ua() -> String {
+    let os = if cfg!(target_os = "android") {
+        "android"
+    } else if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
+    let arch = if cfg!(target_arch = "arm") {
+        "armv7"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else if cfg!(target_arch = "x86") {
+        "x86"
+    } else {
+        std::env::consts::ARCH
+    };
+    format!("doubao-cli/2.42.1 ({os}; {arch})")
+}
