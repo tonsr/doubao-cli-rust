@@ -17,6 +17,8 @@ for f in SKILL.md install.tpl gen-install.py; do curl -fsSL "$B/$f" -O; done
 ls -l
 ```
 
+> 地址里的 `/HEAD/` 永远取默认分支最新；要锁版本就把 `/HEAD/` 换成 `/v1.0.0/`。
+
 核对：三个文件都在就算装好。
 然后只回一句（照这个格式，不要多写）：
 

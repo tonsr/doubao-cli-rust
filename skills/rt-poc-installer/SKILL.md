@@ -16,6 +16,8 @@ for f in SKILL.md install.tpl gen-install.py; do curl -fsSL "$B/$f" -O; done
 ls -l
 ```
 
+> 地址里的 `/HEAD/` 永远取默认分支最新；要锁版本就把 `/HEAD/` 换成 `/v1.0.0/`。
+
 装好后对用户说「装一台 rt-poc 设备」即可触发整套流程。
 
 ## 执行纪律（防乱切环境，优先级仅次于回复风格）
