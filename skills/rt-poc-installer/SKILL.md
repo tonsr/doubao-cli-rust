@@ -24,6 +24,7 @@ ls -l
 - **当前环境能做的就地做**：生成脚本、起下载服务、往目标机推文件，都不需要先切环境。
 - **目标机不清楚时只问一句**：「目标机是 Linux 还是 Android，IP 或 adb 地址是什么」。不要靠反复切环境试探。
 - **已有可用 ck 就不扫码。** 先拿现成的 `devlink/ck.txt` 起一轮试，`report_device code 0` 就说明能用，直接省掉扫码。
+- **交付交文件，不交内网地址。** 生成的 `install.sh` 走附件/飞书云盘交付，用户下载后 `sh install.sh` 执行；内网 wget 地址只在同网段时作备选。
 - **不重复劳动**：已装好的 CLI 不再下载，已生成的脚本不再重做，已确认的事实不再复验。
 - 每步动手前自问一次：这一步非切环境不可吗？答案是否，就原地做完。
 
@@ -85,12 +86,17 @@ python3 gen-install.py --ck <ck文件> --apiq <apiq文件> \
 ```
 模板 `install.tpl` 必须和脚本同目录。产物约 2.9MB，ck 与两个架构的二进制全部 base64 内嵌。
 
-### 6. 交付
-给下载入口（HTTP 服务或直传），然后给出这一条：
+### 6. 交付（交文件，不是交内网地址）
+**把生成好的 `install.sh` 当成文件交给用户**（附件交付 / 上传飞书云盘 / 任意可下载渠道）。用户拿到文件直接执行：
+
 ```sh
-wget -O /tmp/i.sh <url> && sh /tmp/i.sh
+sh install.sh                        # 全自动
+sh install.sh --name rt-poc-53       # 指定设备名
+sh install.sh --dev-id <16位数字>     # 复用已有身份
+sh install.sh --uninstall            # 卸载
 ```
-可选参数：`--dev-id <16位数字>` 复用身份、`--name rt-poc-xxx` 指定设备名、`--uninstall` 卸载。
+
+**不要默认给 `wget http://内网IP:端口/install.sh` 这种地址**——目标机多半跨网段，连不上，这条路只在确认同网段时作为备选。
 
 ### 7. 验收
 目标机跑完看到 `[OK] 上线成功 device_id=... name=...`；再用 `rt-poc devices` 核对对应 id `online=Y`。
