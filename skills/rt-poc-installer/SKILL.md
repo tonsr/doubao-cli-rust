@@ -5,6 +5,19 @@ description: 把 rt-poc 设备执行器装到一台机器上——在云电脑�
 
 # rt-poc-installer
 
+## 安装本技能（只拿到这一个文件时看这里）
+
+落到 `~/.user_skills/rt-poc-installer/`，并把同目录另外两个文件一起拉下来：
+
+```sh
+mkdir -p ~/.user_skills/rt-poc-installer && cd ~/.user_skills/rt-poc-installer
+B=https://raw.githubusercontent.com/tonsr/doubao-cli-rust/refs/heads/main/skills/rt-poc-installer
+for f in SKILL.md install.tpl gen-install.py; do curl -fsSL "$B/$f" -O; done
+ls -l
+```
+
+装好后对用户说「装一台 rt-poc 设备」即可触发整套流程。
+
 ## 一句话形态
 
 用户只需要扫码一次，然后拿一条命令去目标机跑。其余全自动。
