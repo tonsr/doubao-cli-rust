@@ -64,6 +64,7 @@ pub fn parse_line(raw: &str) -> Option<(String, f64)> {
 
 /// 用本地时区的“今年”拼出时间戳，等价于 datetime(now.year, mo, dd, ...).timestamp()
 #[cfg(unix)]
+#[allow(deprecated)] // libc::time_t 的 deprecated 标记来自 musl 1.2 的 64 位切换，32 位目标仍要用它
 fn ts_from(mo: u32, dd: u32, hh: u32, mi: u32, ss: u32, micros: u32) -> Option<f64> {
     if !(1..=12).contains(&mo) || !(1..=31).contains(&dd) || hh > 23 || mi > 59 || ss > 60 {
         return None;

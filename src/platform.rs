@@ -96,7 +96,8 @@ pub fn rss_kb() -> u64 {
 
 /// 把空闲内存还给内核（仅 glibc 有 malloc_trim）。
 pub fn trim() {
-    #[cfg(target_os = "linux")]
+    // malloc_trim 只有 glibc 有，musl 的 libc crate 里不存在这个符号（CI 的 *-musl 目标会直接编译失败）
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::malloc_trim(0);
     }
