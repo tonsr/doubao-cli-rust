@@ -15,6 +15,27 @@ impl Tls {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        // 额外根证书：RT_CA_FILE=/path/ca.pem[:/path2.pem]
+        // 企业出网网关（如 alb-outbound-gateway CA）做 TLS 中间人时，webpki-roots 里的公有根验不过，
+        // 把自己的根证书 PEM 接进来即可；不设置时行为不变（仍全程校验）。
+        if let Ok(list) = std::env::var("RT_CA_FILE") {
+            for path in list.split(':').filter(|s| !s.trim().is_empty()) {
+                match std::fs::read(path) {
+                    Ok(data) => {
+                        let mut n = 0usize;
+                        for cert in rustls_pemfile::certs(&mut &data[..]).flatten() {
+                            if roots.add(cert).is_ok() {
+                                n += 1;
+                            }
+                        }
+                        if std::env::var("RT_DEBUG").map(|v| v == "1").unwrap_or(false) {
+                            eprintln!("[wss] RT_CA_FILE {path} 载入 {n} 张根证书");
+                        }
+                    }
+                    Err(e) => eprintln!("[wss] RT_CA_FILE 读取失败 {path}: {e}"),
+                }
+            }
+        }
         let cfg = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
