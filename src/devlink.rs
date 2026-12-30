@@ -831,7 +831,7 @@ fn grep_via_bin(
     if a > 0 {
         cmd.arg(format!("-A{a}"));
     }
-    cmd.arg("-e").arg(pat).arg(base);
+    cmd.arg("-E").arg(pat).arg(base);
     cmd.current_dir(platform::home());
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(so))
@@ -1019,6 +1019,158 @@ fn grep_fallback(
     (0, out, String::new())
 }
 
+
+// ---- Write / Edit / Glob：补齐官方本地工具集 ----
+fn write_file_tool(input: &Value) -> (i32, String, String) {
+    let p = arg_str(input, &["file_path", "filePath", "path"]);
+    if p.is_empty() {
+        return (1, String::new(), "缺少 file_path".to_string());
+    }
+    // content 不走 arg_str（会被 trim，破坏缩进/换行）
+    let content = input
+        .get("content")
+        .or_else(|| input.get("text"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let abs = resolve_path(&p);
+    if let Some(d) = abs.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    match std::fs::write(&abs, content.as_bytes()) {
+        Ok(_) => (
+            0,
+            format!("Wrote {} bytes to {}", content.as_bytes().len(), abs.display()),
+            String::new(),
+        ),
+        Err(e) => (1, String::new(), format!("写入失败 {}: {e}", abs.display())),
+    }
+}
+
+fn edit_file_tool(input: &Value) -> (i32, String, String) {
+    let p = arg_str(input, &["file_path", "filePath", "path"]);
+    if p.is_empty() {
+        return (1, String::new(), "缺少 file_path".to_string());
+    }
+    let old = input
+        .get("old_string")
+        .or_else(|| input.get("oldString"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let new = input
+        .get("new_string")
+        .or_else(|| input.get("newString"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    if old.is_empty() {
+        return (1, String::new(), "缺少 old_string".to_string());
+    }
+    let all = arg_bool(input, &["replace_all", "replaceAll"]);
+    let abs = resolve_path(&p);
+    let txt = match std::fs::read_to_string(&abs) {
+        Ok(t) => t,
+        Err(e) => return (1, String::new(), format!("读取失败 {}: {e}", abs.display())),
+    };
+    let n = txt.matches(old.as_str()).count();
+    if n == 0 {
+        return (
+            1,
+            String::new(),
+            "未找到 old_string（先用 Read 确认原文，注意空格与换行）".to_string(),
+        );
+    }
+    if n > 1 && !all {
+        return (
+            1,
+            String::new(),
+            format!("old_string 出现 {n} 次不唯一；补充上下文或置 replace_all=true"),
+        );
+    }
+    let out = if all {
+        txt.replace(old.as_str(), new.as_str())
+    } else {
+        txt.replacen(old.as_str(), new.as_str(), 1)
+    };
+    if let Err(e) = std::fs::write(&abs, out.as_bytes()) {
+        return (1, String::new(), format!("写入失败: {e}"));
+    }
+    (
+        0,
+        format!("Edited {} ({} 处)", abs.display(), if all { n } else { 1 }),
+        String::new(),
+    )
+}
+
+fn glob_tool(input: &Value) -> (i32, String, String) {
+    let pat = arg_str(input, &["pattern", "glob"]);
+    if pat.is_empty() {
+        return (1, String::new(), "缺少 pattern".to_string());
+    }
+    let base = match arg_str(input, &["path", "dir", "root"]) {
+        s if s.is_empty() => resolve_path("."),
+        s => resolve_path(&s),
+    };
+    let mut hits: Vec<(u64, String)> = Vec::new();
+    walk_glob(&base, &pat, &mut hits, 0);
+    if hits.is_empty() {
+        return (0, format!("(无匹配: {pat} @ {})", base.display()), String::new());
+    }
+    hits.sort_by(|x, y| y.0.cmp(&x.0));
+    let total = hits.len();
+    let mut out = String::new();
+    for (_, p) in hits.iter().take(200) {
+        out.push_str(p);
+        out.push('\n');
+    }
+    if total > 200 {
+        out.push_str(&format!("[另有 {} 个未列出]", total - 200));
+    }
+    (0, out, String::new())
+}
+
+fn walk_glob(dir: &std::path::Path, pat: &str, out: &mut Vec<(u64, String)>, depth: usize) {
+    if depth > 12 || out.len() > 4000 {
+        return;
+    }
+    let rd = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.')
+            || name == "node_modules"
+            || name == "target"
+            || name == "build"
+            || name == "__pycache__"
+        {
+            continue;
+        }
+        let p = e.path();
+        let ft = match e.file_type() {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        if ft.is_dir() {
+            walk_glob(&p, pat, out, depth + 1);
+        } else {
+            let ps = p.to_string_lossy().to_string();
+            if glob_pass(pat, &ps) {
+                let mt = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                out.push((mt, ps));
+            }
+        }
+    }
+}
+
 fn process_tool(node: &Value, cmd: i64) {
     let name = node.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let tcid = node
@@ -1055,8 +1207,14 @@ fn process_tool(node: &Value, cmd: i64) {
         .unwrap_or("")
         .to_string();
     log(&format!(
-        "### TOOL name={name:?} tcid={tcid:?} cmd={}",
-        cmdline.chars().take(200).collect::<String>()
+        "### TOOL name={name:?} tcid={tcid:?} cmd={} input={}",
+        cmdline.chars().take(200).collect::<String>(),
+        serde_json::to_string(&input)
+            .unwrap_or_default()
+            .chars()
+            .take(800)
+            .collect::<String>()
+            .replace('\n', " ")
     ));
     let (rc, out, err) = if !cmdline.is_empty() {
         run_sh(&cmdline)
@@ -1155,6 +1313,12 @@ fn process_tool(node: &Value, cmd: i64) {
         read_tool(&input)
     } else if name.eq_ignore_ascii_case("grep") {
         grep_tool(&input)
+    } else if name.eq_ignore_ascii_case("write") {
+        write_file_tool(&input)
+    } else if name.eq_ignore_ascii_case("edit") {
+        edit_file_tool(&input)
+    } else if name.eq_ignore_ascii_case("glob") {
+        glob_tool(&input)
     } else {
         (0, format!("(unsupported tool: {name})"), String::new())
     };
