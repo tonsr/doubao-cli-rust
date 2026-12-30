@@ -533,6 +533,492 @@ fn upload_result(tcid: &str, name: &str, out: &str, err: &str, rc: i32, cmd: i64
     ));
 }
 
+// ================= Read / Grep：补官方 CLI 的本地文件工具 =================
+// 输出受 upload_result 的 20000 字符上限约束，这里按 ~17000 字符自截断并显式标注，
+// 不做"悄悄截一半"——让模型能看出还有多少没读。
+// 参数名按官方口径（file_path / offset / limit；pattern / path / glob / output_mode / -A -B -C -i），
+// 同时兼容 camelCase 与常见别名，字段缺失走安全默认。
+
+fn arg_str(input: &Value, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(s) = input.get(*k).and_then(|x| x.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn arg_num(input: &Value, keys: &[&str]) -> Option<i64> {
+    for k in keys {
+        if let Some(v) = input.get(*k) {
+            if let Some(n) = v.as_i64() {
+                return Some(n);
+            }
+            if let Some(f) = v.as_f64() {
+                return Some(f as i64);
+            }
+            if let Some(s) = v.as_str() {
+                if let Ok(n) = s.trim().parse::<i64>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn arg_bool(input: &Value, keys: &[&str]) -> bool {
+    for k in keys {
+        if let Some(v) = input.get(*k) {
+            if let Some(b) = v.as_bool() {
+                return b;
+            }
+            if let Some(n) = v.as_i64() {
+                return n != 0;
+            }
+            if let Some(s) = v.as_str() {
+                return matches!(s.trim().to_lowercase().as_str(), "1" | "true" | "yes" | "on");
+            }
+        }
+    }
+    false
+}
+
+fn resolve_path(p: &str) -> std::path::PathBuf {
+    let pb = std::path::PathBuf::from(p);
+    if pb.is_absolute() {
+        pb
+    } else {
+        platform::home().join(pb)
+    }
+}
+
+fn read_tool(input: &Value) -> (i32, String, String) {
+    let raw = arg_str(input, &["file_path", "filePath", "path", "file"]);
+    if raw.is_empty() {
+        return (1, String::new(), "Read: 缺 file_path 参数".to_string());
+    }
+    let fp = resolve_path(&raw);
+    let md = match std::fs::metadata(&fp) {
+        Ok(m) => m,
+        Err(e) => return (1, String::new(), format!("Read: 打不开 {}: {e}", fp.display())),
+    };
+    if md.is_dir() {
+        return (
+            0,
+            format!("[目录] {}（Read 只读单文件；列目录用 Bash ls）", fp.display()),
+            String::new(),
+        );
+    }
+    let size = md.len();
+    let ext = fp
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "heic"
+    ) {
+        return (
+            0,
+            format!(
+                "[图片] {} {}B —— 本执行器还没有图片上传通道（FileBatchUpload 未实现），模型看不到像素；先用 Bash（file/identify 等）处理，或等上传链路补齐",
+                fp.display(),
+                size
+            ),
+            String::new(),
+        );
+    }
+    if size > 8 * 1024 * 1024 {
+        return (
+            1,
+            String::new(),
+            format!(
+                "Read: {} 有 {}B，超过 8MB 上限；请用 offset/limit 分段，或先 Grep 定位",
+                fp.display(),
+                size
+            ),
+        );
+    }
+    let data = match std::fs::read(&fp) {
+        Ok(d) => d,
+        Err(e) => return (1, String::new(), format!("Read: 读取失败 {e}")),
+    };
+    if data.iter().take(8192).any(|b| *b == 0u8) {
+        return (
+            0,
+            format!("[二进制] {} {}B（含 NUL 字节，不按文本返回）", fp.display(), size),
+            String::new(),
+        );
+    }
+    let text = String::from_utf8_lossy(&data).to_string();
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let offset = arg_num(input, &["offset", "start_line", "startLine", "start"])
+        .unwrap_or(1)
+        .max(1) as usize;
+    let limit = arg_num(input, &["limit", "lines", "count", "max_lines"])
+        .unwrap_or(2000)
+        .max(1) as usize;
+    let start = (offset - 1).min(total);
+    let end = (start + limit).min(total);
+    const MAX_CHARS: usize = 17000;
+    let mut out = String::new();
+    let mut last = start;
+    let mut cut = false;
+    for i in start..end {
+        let row = format!("{}\t{}\n", i + 1, lines[i]);
+        if out.len() + row.len() > MAX_CHARS {
+            cut = true;
+            break;
+        }
+        out.push_str(&row);
+        last = i + 1;
+    }
+    if start >= total {
+        out.push_str(&format!(
+            "[EOF] 文件共 {total} 行，offset={offset} 已到末尾\n"
+        ));
+    } else if cut {
+        out.push_str(&format!(
+            "[截断] 超过 {MAX_CHARS} 字符上限：已返回 {}-{} 行，共 {total} 行，继续用 offset={}\n",
+            start + 1,
+            last,
+            last + 1
+        ));
+    } else if end < total {
+        out.push_str(&format!(
+            "[未完] 共 {total} 行，已返回 {}-{}，继续用 offset={}\n",
+            start + 1,
+            end,
+            end + 1
+        ));
+    }
+    (0, out, String::new())
+}
+
+fn glob_match(pat: &[char], s: &[char]) -> bool {
+    if pat.is_empty() {
+        return s.is_empty();
+    }
+    match pat[0] {
+        '*' => glob_match(&pat[1..], s) || (!s.is_empty() && glob_match(pat, &s[1..])),
+        '?' => !s.is_empty() && glob_match(&pat[1..], &s[1..]),
+        c => !s.is_empty() && s[0] == c && glob_match(&pat[1..], &s[1..]),
+    }
+}
+
+fn glob_pass(glob: &str, path: &str) -> bool {
+    if glob.is_empty() {
+        return true;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let mut g = glob.trim();
+    if let Some(r) = g.strip_prefix("**/") {
+        g = r;
+    }
+    if let Some(r) = g.strip_prefix("./") {
+        g = r;
+    }
+    let gc: Vec<char> = g.chars().collect();
+    if g.contains('/') {
+        glob_match(&gc, &path.chars().collect::<Vec<_>>())
+            || glob_match(&gc, &name.chars().collect::<Vec<_>>())
+    } else {
+        glob_match(&gc, &name.chars().collect::<Vec<_>>())
+    }
+}
+
+/// 结果行取文件路径：grep 的 context 行用 '-' 分隔，普通行用 ':'。
+fn line_path(line: &str) -> &str {
+    match (line.find(':'), line.find('-')) {
+        (Some(a), Some(b)) => {
+            if a <= b {
+                &line[..a]
+            } else {
+                &line[..b]
+            }
+        }
+        (Some(a), None) => &line[..a],
+        (None, Some(b)) => &line[..b],
+        (None, None) => line,
+    }
+}
+
+fn grep_tool(input: &Value) -> (i32, String, String) {
+    let pat = arg_str(input, &["pattern", "regex", "query"]);
+    if pat.is_empty() {
+        return (1, String::new(), "Grep: 缺 pattern 参数".to_string());
+    }
+    let raw_path = arg_str(input, &["path", "dir", "directory", "cwd"]);
+    let base = if raw_path.is_empty() {
+        platform::home()
+    } else {
+        resolve_path(&raw_path)
+    };
+    let ic = arg_bool(input, &["-i", "ignore_case", "ignoreCase", "case_insensitive"]);
+    let mode = {
+        let m = arg_str(input, &["output_mode", "outputMode", "mode"]);
+        if m.is_empty() {
+            "content".to_string()
+        } else {
+            m
+        }
+    };
+    let limit = arg_num(input, &["head_limit", "headLimit", "limit", "max_results"])
+        .unwrap_or(250)
+        .max(1) as usize;
+    let before = arg_num(input, &["-B", "before_context", "beforeContext", "context_before"])
+        .unwrap_or(0)
+        .max(0) as usize;
+    let after = arg_num(input, &["-A", "after_context", "afterContext", "context_after"])
+        .unwrap_or(0)
+        .max(0) as usize;
+    let ctx = arg_num(input, &["-C", "context"]).unwrap_or(0).max(0) as usize;
+    let (b, a) = if ctx > 0 {
+        (ctx.max(before), ctx.max(after))
+    } else {
+        (before, after)
+    };
+    let glob = arg_str(input, &["glob", "include", "file_pattern"]);
+    if let Some(r) = grep_via_bin(&pat, &base, ic, &mode, limit, b, a, &glob) {
+        return (0, r, String::new());
+    }
+    grep_fallback(&pat, &base, ic, &mode, limit, b, a, &glob)
+}
+
+/// 优先走系统 grep（正则、二进制跳过、速度都好）；返回 None 表示不可用 → 调用方退字面量实现。
+fn grep_via_bin(
+    pat: &str,
+    base: &std::path::Path,
+    ic: bool,
+    mode: &str,
+    limit: usize,
+    b: usize,
+    a: usize,
+    glob: &str,
+) -> Option<String> {
+    use std::process::{Command, Stdio};
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let fo = std::env::temp_dir().join(format!("rtpoc_grep_{id}.out"));
+    let fe = std::env::temp_dir().join(format!("rtpoc_grep_{id}.err"));
+    let so = std::fs::File::create(&fo).ok()?;
+    let se = std::fs::File::create(&fe).ok()?;
+    let mut cmd = Command::new("grep");
+    cmd.arg("-r").arg("-n");
+    match mode {
+        "files_with_matches" => {
+            cmd.arg("-l");
+        }
+        "count" => {
+            cmd.arg("-c");
+        }
+        _ => {}
+    }
+    if ic {
+        cmd.arg("-i");
+    }
+    if b > 0 {
+        cmd.arg(format!("-B{b}"));
+    }
+    if a > 0 {
+        cmd.arg(format!("-A{a}"));
+    }
+    cmd.arg("-e").arg(pat).arg(base);
+    cmd.current_dir(platform::home());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(so))
+        .stderr(Stdio::from(se));
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = std::fs::remove_file(&fo);
+            let _ = std::fs::remove_file(&fe);
+            return None;
+        }
+    };
+    let mut waited = 0u32;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) => {
+                waited += 1;
+                if waited > 300 {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => break None,
+        }
+    };
+    let mut raw: Vec<u8> = Vec::new();
+    if let Ok(mut f) = std::fs::File::open(&fo) {
+        use std::io::Read;
+        let _ = f.by_ref().take(512 * 1024).read_to_end(&mut raw);
+    }
+    let _ = std::fs::remove_file(&fo);
+    let _ = std::fs::remove_file(&fe);
+    let code = status.and_then(|s| s.code()).unwrap_or(-1);
+    // 2 = 参数不被支持（如 toybox 的 -A/-B）；-1 = 超时 → 都交给字面量实现
+    if code == 2 || code == -1 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let mut out = String::new();
+    let mut n = 0usize;
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if !glob.is_empty() && !glob_pass(glob, line_path(line)) {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+        n += 1;
+        if n >= limit || out.len() > 17000 {
+            out.push_str(&format!("[截断] 已达 head_limit={limit} 或字符上限\n"));
+            break;
+        }
+    }
+    if out.is_empty() {
+        out.push_str("(无匹配)\n");
+    }
+    Some(out)
+}
+
+/// 无 grep 时的退路：纯字面量匹配（大小写可选），支持 -A/-B 上下文与 glob 过滤。
+fn grep_fallback(
+    pat: &str,
+    base: &std::path::Path,
+    ic: bool,
+    mode: &str,
+    limit: usize,
+    b: usize,
+    a: usize,
+    glob: &str,
+) -> (i32, String, String) {
+    let needle = if ic { pat.to_lowercase() } else { pat.to_string() };
+    let mut out = String::new();
+    let mut hits = 0usize;
+    let mut files = 0usize;
+    let mut stack = vec![base.to_path_buf()];
+    let mut stop = false;
+    while let Some(d) = stack.pop() {
+        if stop {
+            break;
+        }
+        let rd = match std::fs::read_dir(&d) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        for e in rd.flatten() {
+            if stop {
+                break;
+            }
+            let p = e.path();
+            let nm = e.file_name().to_string_lossy().into_owned();
+            if nm.starts_with('.') {
+                continue;
+            }
+            if matches!(nm.as_str(), "node_modules" | "target" | "build" | "__pycache__") {
+                continue;
+            }
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir {
+                if stack.len() < 2000 {
+                    stack.push(p);
+                }
+                continue;
+            }
+            if files >= 4000 {
+                stop = true;
+                break;
+            }
+            let rel = p.to_string_lossy().into_owned();
+            if !glob.is_empty() && !glob_pass(glob, &rel) {
+                continue;
+            }
+            let md = match std::fs::metadata(&p) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if md.len() > 2 * 1024 * 1024 {
+                continue;
+            }
+            let data = match std::fs::read(&p) {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            if data.iter().take(4096).any(|x| *x == 0u8) {
+                continue;
+            }
+            files += 1;
+            let text = String::from_utf8_lossy(&data).into_owned();
+            let lines: Vec<&str> = text.lines().collect();
+            let mut printed = 0usize;
+            for (i, l) in lines.iter().enumerate() {
+                let hay = if ic { l.to_lowercase() } else { l.to_string() };
+                if !hay.contains(&needle) {
+                    continue;
+                }
+                if mode == "files_with_matches" {
+                    out.push_str(&format!("{rel}\n"));
+                    hits += 1;
+                    if hits >= limit {
+                        stop = true;
+                        break;
+                    }
+                    break;
+                }
+                if mode == "count" {
+                    hits += 1;
+                    break;
+                }
+                let from = i.saturating_sub(b);
+                let to = (i + a + 1).min(lines.len());
+                for j in from..to {
+                    if j + 1 <= printed {
+                        continue;
+                    }
+                    printed = j + 1;
+                    let row = format!("{rel}:{}:{}\n", j + 1, lines[j]);
+                    if out.len() + row.len() > 17000 || hits >= limit {
+                        stop = true;
+                        break;
+                    }
+                    out.push_str(&row);
+                    if j == i {
+                        hits += 1;
+                    }
+                }
+                if stop {
+                    break;
+                }
+            }
+        }
+    }
+    if mode == "count" {
+        out = format!("{}:{} matches\n", base.display(), hits);
+    }
+    if hits == 0 && out.trim().is_empty() {
+        out.push_str("(无匹配)\n");
+    }
+    if stop {
+        out.push_str(&format!("[截断] 已达 head_limit={limit}\n"));
+    }
+    (0, out, String::new())
+}
+
 fn process_tool(node: &Value, cmd: i64) {
     let name = node.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let tcid = node
@@ -665,6 +1151,10 @@ fn process_tool(node: &Value, cmd: i64) {
         } else {
             (0, format!("(sandbox op type={t} 未实现)"), String::new())
         }
+    } else if name.eq_ignore_ascii_case("read") {
+        read_tool(&input)
+    } else if name.eq_ignore_ascii_case("grep") {
+        grep_tool(&input)
     } else {
         (0, format!("(unsupported tool: {name})"), String::new())
     };
@@ -1396,4 +1886,81 @@ pub fn probe_result(tcid: &str, sandbox: &str, text: &str) {
         25,
     );
     println!("C upload_command_result -> {}", r.to_string().chars().take(400).collect::<String>());
+}
+
+#[cfg(test)]
+mod tool_tests {
+    use super::*;
+
+    fn td() -> std::path::PathBuf {
+        std::env::temp_dir()
+    }
+
+    #[test]
+    fn read_text_offset_limit_and_image() {
+        let p = td().join("rtpoc_t_read.txt");
+        std::fs::write(&p, "l1\nl2\nl3\nl4\nl5\n").unwrap();
+        let (rc, out, err) = read_tool(&json!({"file_path": p.to_string_lossy()}));
+        assert_eq!(rc, 0, "err={err}");
+        assert!(out.contains("1\tl1"), "{out}");
+        assert!(out.contains("5\tl5"), "{out}");
+
+        let (rc2, out2, _) = read_tool(&json!({"file_path": p.to_string_lossy(), "offset": 2, "limit": 2}));
+        assert_eq!(rc2, 0);
+        assert!(out2.starts_with("2\tl2"), "{out2}");
+        assert!(out2.contains("[未完]"), "{out2}");
+
+        let (rc3, out3, _) = read_tool(&json!({"file_path": p.to_string_lossy(), "offset": 9}));
+        assert_eq!(rc3, 0);
+        assert!(out3.contains("[EOF]"), "{out3}");
+
+        // 缺参数 / 不存在
+        assert_eq!(read_tool(&json!({})).0, 1);
+        assert_eq!(read_tool(&json!({"file_path": "/no/such/file"})).0, 1);
+
+        // 图片走提示分支，不当文本读
+        let ip = td().join("rtpoc_t_x.png");
+        std::fs::write(&ip, b"\x89PNG\r\n").unwrap();
+        let (rc4, out4, _) = read_tool(&json!({"file_path": ip.to_string_lossy()}));
+        assert_eq!(rc4, 0);
+        assert!(out4.contains("[图片]"), "{out4}");
+    }
+
+    #[test]
+    fn grep_pattern_glob_ignorecase_count() {
+        let d = td().join("rtpoc_t_grep");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.rs"), "fn foo() {}\nlet x = 1;\n").unwrap();
+        std::fs::write(d.join("b.txt"), "nothing here\n").unwrap();
+        let base = d.to_string_lossy().into_owned();
+
+        let (rc, out, err) = grep_tool(&json!({"pattern": "foo", "path": base}));
+        assert_eq!(rc, 0, "err={err}");
+        assert!(out.contains("a.rs"), "{out}");
+
+        // glob 只留 txt
+        let (_, out2, _) = grep_tool(&json!({"pattern": "foo", "path": base, "glob": "*.txt"}));
+        assert!(!out2.contains("a.rs"), "{out2}");
+
+        // -i 大小写
+        let (_, out3, _) = grep_tool(&json!({"pattern": "FOO", "path": base, "-i": true}));
+        assert!(out3.contains("a.rs"), "{out3}");
+
+        // count 模式
+        let (_, out4, _) = grep_tool(&json!({"pattern": "foo", "path": base, "output_mode": "count"}));
+        assert!(!out4.trim().is_empty(), "{out4}");
+
+        // 缺 pattern
+        assert_eq!(grep_tool(&json!({"path": base})).0, 1);
+    }
+
+    #[test]
+    fn glob_pass_cases() {
+        assert!(glob_pass("", "/a/b/c.rs"));
+        assert!(glob_pass("*.rs", "/a/b/c.rs"));
+        assert!(!glob_pass("*.rs", "/a/b/c.txt"));
+        assert!(glob_pass("**/*.rs", "/a/b/c.rs"));
+        assert!(glob_pass("c.?s", "/a/b/c.rs"));
+    }
 }
