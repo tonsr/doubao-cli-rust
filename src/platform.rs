@@ -174,17 +174,22 @@ fn kernel_release() -> String {
         .unwrap_or_default()
 }
 
-/// 默认 UA。官方是 `doubao-cli/2.42.1 (linux; aarch64)` 这种形状，按运行机实际平台生成。
-pub fn ua() -> String {
-    let os = if cfg!(target_os = "android") {
+/// WS 路径 `os=` 参数用的短名，官方取值是 `linux` / `windows` / `mac` / `android`。
+pub fn os_tag() -> &'static str {
+    if cfg!(target_os = "android") {
         "android"
     } else if cfg!(windows) {
         "windows"
     } else if cfg!(target_os = "macos") {
-        "macos"
+        "mac"
     } else {
         "linux"
-    };
+    }
+}
+
+/// 默认 UA。官方是 `doubao-cli/2.42.1 (linux; aarch64)` 这种形状，按运行机实际平台生成。
+pub fn ua() -> String {
+    let os = os_tag();
     let arch = if cfg!(target_arch = "arm") {
         "armv7"
     } else if cfg!(target_arch = "aarch64") {

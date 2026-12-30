@@ -77,7 +77,7 @@ wss://wss100-normal.doubao.com/ws/v2
   &access_key=<ws_access_key_v2>&fpid=1289&aid=482431
   &device_id=<device_id>&xsack=0&xaack=0&xsqos=0&qos_sdk_version=2&web_did_conn=1
   &use-olympus-account=1&conn_tag=<uuid>,desktop_cli&language=zh
-  &doubao_device_platform=desktop&os=linux&real_aid=1072024
+  &doubao_device_platform=desktop&os=<平台短名：linux|android|windows|mac>&real_aid=1072024
   &pkg_type=inhouse_version&pc_version=2.42.1&doubao_pc_version=2.42.1
   &region=CN&sys_region=CN&samantha_web=1&web_platform=desktop&runtime=web
   &runtime_version=3.51.0&client_platform=pc_client

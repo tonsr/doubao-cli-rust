@@ -769,16 +769,17 @@ fn ws_loop() -> ! {
         let path = format!(
             "/ws/v2?device_platform=web&version_code=20800&access_key={akv}&fpid={FPID}&aid={AID_WS}\
 &device_id={devid}&xsack=0&xaack=0&xsqos=0&qos_sdk_version=2&web_did_conn=1&use-olympus-account=1\
-&conn_tag={tab},desktop_cli&language=zh&doubao_device_platform=desktop&os=linux&real_aid=1072024\
+&conn_tag={tab},desktop_cli&language=zh&doubao_device_platform=desktop&os={os}&real_aid=1072024\
 &pkg_type=inhouse_version&pc_version=2.42.1&doubao_pc_version=2.42.1&region=CN&sys_region=CN\
 &samantha_web=1&web_platform=desktop&runtime=web&runtime_version=3.51.0&client_platform=pc_client\
 &chromium_version=147.0.7727.149&channel=&fp=verify_{devid}&web_tab_id={tab}",
             devid = dev(),
-            akv = ak()
+            akv = ak(),
+            os = platform::os_tag()
         );
         match wss::Ws::connect(HOST, &path, &c.ck, &c.ua) {
             Ok(mut ws) => {
-                log(&format!("=== WS 已连接 tab={tab}"));
+                log(&format!("=== WS 已连接 tab={tab} os={} ua_arch_ok", platform::os_tag()));
                 let mut last = std::time::Instant::now();
                 loop {
                     drain_out(&mut ws);
