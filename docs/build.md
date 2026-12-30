@@ -19,7 +19,8 @@ cargo build --release --bin rt-poc
 | `x86_64-unknown-linux-gnu` | `cargo build --release` | – |
 | `x86_64-unknown-linux-musl` | `cargo build --release --target x86_64-unknown-linux-musl` | `musl-tools` |
 | `aarch64-unknown-linux-gnu` | `--target aarch64-unknown-linux-gnu` | `gcc-aarch64-linux-gnu`；在 aarch64 机器上原生编最省事 |
-| `armv7-unknown-linux-musleabihf` | `--target armv7-unknown-linux-musleabihf` | `gcc-arm-linux-gnueabihf` + musl 交叉 |
+| `armv7-unknown-linux-gnueabihf` | `--target armv7-unknown-linux-gnueabihf` | `gcc-arm-linux-gnueabihf`（CI 用这个） |
+| `armv7-unknown-linux-musleabihf` | `--target armv7-unknown-linux-musleabihf` | 需自备 arm musl 工具链，Ubuntu 无现成包 |
 | `aarch64-apple-darwin` / `x86_64-apple-darwin` | 原生 `cargo build` | macOS runner |
 | `x86_64-pc-windows-gnu` | `cargo build --release --bin rt-poc` | 只要 `rt-poc`（`sign` 在 Windows 上不必编） |
 | `x86_64-pc-windows-msvc` | 同上 | CI 用 windows-2022 |
@@ -86,7 +87,9 @@ docker build -t rt-poc .
 `linux-x86_64` / `linux-x86_64-musl` / `linux-aarch64` / `linux-armv7` / `macos-x86_64` / `macos-arm64` /
 `windows-x86_64` / `android-armv7` / `android-arm64`，各出 `rt-poc-<platform>` 产物。
 
-> 状态：CI 矩阵已写好但尚未跑过验证。本机（x86_64）上实际验证过的是：linux x86_64 release 构建成功、
+> musl 目标要 `musl-tools` 并把 `CC_x86_64_unknown_linux_musl` 指到 `musl-gcc`（cc-rs 默认找 `x86_64-linux-musl-gcc`，Ubuntu 只装 `musl-gcc`）。
+>
+> 状态：首轮 CI 已在跑，musl 缺工具链的报错已修（v2）。本机（x86_64）上实际验证过的是：linux x86_64 release 构建成功、
 > windows-gnu 与 aarch64-linux-gnu 类型检查通过、`--features sign` 构建成功。macOS/Android 的真实链接依赖 CI 原生 runner。
 
 ## 常见编译错误

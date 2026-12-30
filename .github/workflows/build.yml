@@ -17,7 +17,7 @@ jobs:
           - { name: linux-x86_64,        os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
           - { name: linux-x86_64-musl,   os: ubuntu-22.04, target: x86_64-unknown-linux-musl }
           - { name: linux-aarch64,       os: ubuntu-22.04, target: aarch64-unknown-linux-gnu, cross: gcc-aarch64-linux-gnu }
-          - { name: linux-armv7,         os: ubuntu-22.04, target: armv7-unknown-linux-musleabihf, cross: gcc-arm-linux-gnueabihf }
+          - { name: linux-armv7,         os: ubuntu-22.04, target: armv7-unknown-linux-gnueabihf,   cross: gcc-arm-linux-gnueabihf }
           - { name: macos-x86_64,        os: macos-13,     target: x86_64-apple-darwin }
           - { name: macos-arm64,         os: macos-14,     target: aarch64-apple-darwin }
           - { name: windows-x86_64,      os: windows-2022, target: x86_64-pc-windows-msvc }
@@ -37,6 +37,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ${{ matrix.cross }}
 
+      - name: 配置 musl 工具链
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> $GITHUB_ENV
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" >> $GITHUB_ENV
+
       - name: 配置 Linux 交叉链接器
         if: matrix.cross
         run: |
@@ -44,9 +52,9 @@ jobs:
             aarch64-unknown-linux-gnu)
               echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
               echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> $GITHUB_ENV ;;
-            armv7-unknown-linux-musleabihf)
-              echo "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=arm-linux-gnueabihf-gcc" >> $GITHUB_ENV
-              echo "CC_armv7_unknown_linux_musleabihf=arm-linux-gnueabihf-gcc" >> $GITHUB_ENV ;;
+            armv7-unknown-linux-gnueabihf)
+              echo "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc" >> $GITHUB_ENV
+              echo "CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc" >> $GITHUB_ENV ;;
           esac
 
       - name: 配置 Android NDK
@@ -79,7 +87,7 @@ jobs:
         run: cargo build --release --bin rt-poc --target ${{ matrix.target }}
 
       - name: 构建签名服务（仅 Linux/macOS）
-        if: matrix.os != 'windows-2022' && !matrix.android
+        if: matrix.name == 'linux-x86_64' || startsWith(matrix.name, 'macos')
         run: cargo build --release --bin rt-poc-sign --features sign --target ${{ matrix.target }}
 
       - name: 打包产物
