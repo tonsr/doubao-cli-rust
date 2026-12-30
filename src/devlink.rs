@@ -1171,6 +1171,156 @@ fn walk_glob(dir: &std::path::Path, pat: &str, out: &mut Vec<(u64, String)>, dep
     }
 }
 
+
+// ---- 后台任务：Bash run_in_background + TaskOutput / TaskStop ----
+#[derive(Clone)]
+struct BgTask {
+    pid: i32,
+    log: String,
+    cmd: String,
+}
+static BGT: OnceLock<Mutex<HashMap<String, BgTask>>> = OnceLock::new();
+
+fn bg_map() -> &'static Mutex<HashMap<String, BgTask>> {
+    BGT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn bg_dir() -> std::path::PathBuf {
+    let d = std::path::PathBuf::from(platform::paths().home).join("rtpoc-bg");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn bg_start(cmdline: &str) -> (i32, String, String) {
+    let d = bg_dir();
+    let ts = now_secs();
+    let script = d.join(format!("task-{ts}.sh"));
+    let logf = d.join(format!("task-{ts}.log"));
+    let body = format!("#!/bin/sh\n{cmdline}\nprintf '\\n[BG_EXIT=%d]\\n' $?\n");
+    if let Err(e) = std::fs::write(&script, body.as_bytes()) {
+        return (1, String::new(), format!("写启停脚本失败: {e}"));
+    }
+    let f = match std::fs::File::create(&logf) {
+        Ok(f) => f,
+        Err(e) => return (1, String::new(), format!("建日志失败: {e}")),
+    };
+    let f2 = match f.try_clone() {
+        Ok(x) => x,
+        Err(_) => return (1, String::new(), "日志句柄复制失败".to_string()),
+    };
+    let mut c = std::process::Command::new("setsid");
+    c.arg("sh").arg(&script);
+    c.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(f))
+        .stderr(std::process::Stdio::from(f2));
+    match c.spawn() {
+        Ok(ch) => {
+            let pid = ch.id() as i32;
+            let tid = pid.to_string();
+            bg_map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    tid.clone(),
+                    BgTask {
+                        pid,
+                        log: logf.to_string_lossy().to_string(),
+                        cmd: cmdline.chars().take(200).collect(),
+                    },
+                );
+            (
+                0,
+                format!(
+                    "backgroundTaskId: {tid}\nlog: {}\nTaskOutput(task_id=\"{tid}\") 读输出，TaskStop(task_id=\"{tid}\") 停止",
+                    logf.display()
+                ),
+                String::new(),
+            )
+        }
+        Err(e) => (1, String::new(), format!("后台启动失败: {e}")),
+    }
+}
+
+fn bg_read_all(log: &str, cap: usize) -> String {
+    let t = std::fs::read_to_string(log).unwrap_or_default();
+    let n = t.chars().count();
+    if n <= cap {
+        t
+    } else {
+        t.chars().skip(n - cap).collect()
+    }
+}
+
+fn taskoutput_tool(input: &Value) -> (i32, String, String) {
+    let tid = arg_str(input, &["task_id", "taskId", "id", "pid"]);
+    if tid.is_empty() {
+        return (1, String::new(), "缺少 task_id".to_string());
+    }
+    let block = arg_bool(input, &["block"]);
+    let mut ms = arg_num(input, &["timeout", "timeout_ms", "timeoutMs"]).unwrap_or(30000);
+    if ms < 0 {
+        ms = 0;
+    }
+    if ms > 120000 {
+        ms = 120000;
+    }
+    let (log, known) = {
+        let g = bg_map().lock().unwrap_or_else(|e| e.into_inner());
+        match g.get(&tid) {
+            Some(t) => (t.log.clone(), true),
+            None => (
+                bg_dir().join(format!("task-{tid}.log")).to_string_lossy().to_string(),
+                false,
+            ),
+        }
+    };
+    let deadline = now_secs() + ((ms as u64) / 1000);
+    loop {
+        let body = bg_read_all(&log, 17000);
+        let done = body.contains("[BG_EXIT=");
+        if done || !block || now_secs() >= deadline {
+            let mut out = body;
+            if !done {
+                out.push_str(&format!("\n[仍在运行: task_id={tid}]"));
+            }
+            if !known {
+                out.push_str(&format!("\n[未登记该 task_id，按 {log} 读取]"));
+            }
+            return (0, out, String::new());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn taskstop_tool(input: &Value) -> (i32, String, String) {
+    let tid = arg_str(input, &["task_id", "taskId", "id", "pid"]);
+    if tid.is_empty() {
+        return (1, String::new(), "缺少 task_id".to_string());
+    }
+    let pid = match bg_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&tid)
+        .map(|t| t.pid)
+    {
+        Some(p) => p,
+        None => tid.parse::<i32>().unwrap_or(0),
+    };
+    if pid <= 0 {
+        return (1, String::new(), format!("无法解析 task_id={tid} 的 pid"));
+    }
+    run_sh(&format!(
+        "kill -TERM -{pid} 2>/dev/null || kill -TERM {pid} 2>/dev/null; sleep 1; (kill -0 {pid} 2>/dev/null && kill -KILL {pid} 2>/dev/null); echo stopped pid={pid}"
+    ))
+}
+
 fn process_tool(node: &Value, cmd: i64) {
     let name = node.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let tcid = node
@@ -1216,8 +1366,16 @@ fn process_tool(node: &Value, cmd: i64) {
             .collect::<String>()
             .replace('\n', " ")
     ));
-    let (rc, out, err) = if !cmdline.is_empty() {
-        run_sh(&cmdline)
+    let (rc, out, err) = if name.eq_ignore_ascii_case("taskoutput") {
+        taskoutput_tool(&input)
+    } else if name.eq_ignore_ascii_case("taskstop") {
+        taskstop_tool(&input)
+    } else if !cmdline.is_empty() {
+        if arg_bool(&input, &["run_in_background", "runInBackground"]) {
+            bg_start(&cmdline)
+        } else {
+            run_sh(&cmdline)
+        }
     } else if name == "local.workspace.apply" {
         let raw = input
             .get("workspace")
