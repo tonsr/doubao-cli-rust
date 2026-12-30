@@ -8,15 +8,17 @@
 
 ## 安装步骤
 
-1. 建目录：`mkdir -p ~/.user_skills/rt-poc-installer`
-2. 从本仓库下载这三个文件放进去：
-   - `skills/rt-poc-installer/SKILL.md`
-   - `skills/rt-poc-installer/gen-install.py`
-   - `skills/rt-poc-installer/install.tpl`
-   地址前缀就是本仓库 raw 根，例如
-   `https://raw.githubusercontent.com/tonsr/doubao-cli-rust/main/skills/rt-poc-installer/SKILL.md`
-3. 核对：`ls -l ~/.user_skills/rt-poc-installer/`，三个文件都在就算装好。
-4. 告诉用户：装好了，说「装一台 rt-poc 设备」就能用。
+一条命令装完（三个文件：`SKILL.md` / `install.tpl` / `gen-install.py`）：
+
+```sh
+mkdir -p ~/.user_skills/rt-poc-installer && cd ~/.user_skills/rt-poc-installer
+B=https://raw.githubusercontent.com/tonsr/doubao-cli-rust/refs/heads/main/skills/rt-poc-installer
+for f in SKILL.md install.tpl gen-install.py; do curl -fsSL "$B/$f" -O; done
+ls -l
+```
+
+核对：三个文件都在就算装好。
+然后告诉用户：装好了，说「装一台 rt-poc 设备」就能用。
 
 ## 装好之后怎么用
 
