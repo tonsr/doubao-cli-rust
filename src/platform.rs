@@ -96,7 +96,7 @@ pub fn rss_kb() -> u64 {
 
 /// 把空闲内存还给内核（仅 glibc 有 malloc_trim）。
 pub fn trim() {
-    #[cfg(all(target_env = "gnu", not(target_os = "android")))]
+    #[cfg(target_os = "linux")]
     unsafe {
         libc::malloc_trim(0);
     }
@@ -104,26 +104,30 @@ pub fn trim() {
 
 /// 常用路径缓存：一次解析，全局 `&'static str` 复用，避免到处拼字符串。
 pub struct Paths {
-    pub home: String,
-    pub dev: String,
-    pub ak: String,
-    pub log: String,
-    pub devlog: String,
-    pub ck: String,
-    pub apiq: String,
-    pub ua: String,
-    pub pcuuid: String,
-    pub devname: String,
+    pub home: &'static str,
+    pub dir: &'static str,
+    pub dev: &'static str,
+    pub ak: &'static str,
+    pub log: &'static str,
+    pub devlog: &'static str,
+    pub ck: &'static str,
+    pub apiq: &'static str,
+    pub ua: &'static str,
+    pub pcuuid: &'static str,
+    pub devname: &'static str,
 }
 
 static PATHS: std::sync::OnceLock<Paths> = std::sync::OnceLock::new();
 
 pub fn paths() -> &'static Paths {
     PATHS.get_or_init(|| {
-        let h = home_str();
-        let d = |n: &str| devlink_file_str(n);
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        let h = leak(home_str());
+        let d = |n: &str| leak(devlink_file_str(n));
+        let d0 = || leak(devlink_dir().to_string_lossy().into_owned());
         Paths {
             home: h,
+            dir: d0(),
             dev: d("dev.txt"),
             ak: d("ak.txt"),
             log: d("devlink.log"),

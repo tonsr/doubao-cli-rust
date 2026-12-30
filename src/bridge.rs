@@ -63,6 +63,7 @@ pub fn parse_line(raw: &str) -> Option<(String, f64)> {
 }
 
 /// 用本地时区的“今年”拼出时间戳，等价于 datetime(now.year, mo, dd, ...).timestamp()
+#[cfg(unix)]
 fn ts_from(mo: u32, dd: u32, hh: u32, mi: u32, ss: u32, micros: u32) -> Option<f64> {
     if !(1..=12).contains(&mo) || !(1..=31).contains(&dd) || hh > 23 || mi > 59 || ss > 60 {
         return None;
@@ -85,6 +86,44 @@ fn ts_from(mo: u32, dd: u32, hh: u32, mi: u32, ss: u32, micros: u32) -> Option<f
         return None;
     }
     Some(secs as f64 + micros as f64 / 1e6)
+}
+
+/// 非 Unix：没有 localtime_r/mktime，用纯算术按 UTC 换算（只差时区偏移）。
+#[cfg(not(unix))]
+fn ts_from(mo: u32, dd: u32, hh: u32, mi: u32, ss: u32, micros: u32) -> Option<f64> {
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&dd) || hh > 23 || mi > 59 || ss > 60 {
+        return None;
+    }
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs() as i64;
+    let (y, _, _) = civil_from_days(now.div_euclid(86400));
+    let days = days_from_civil(y, mo as i64, dd as i64);
+    Some((days * 86400 + (hh as i64) * 3600 + (mi as i64) * 60 + ss as i64) as f64
+        + micros as f64 / 1e6)
+}
+
+#[cfg(not(unix))]
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+#[cfg(not(unix))]
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 /// 最小 HTTP POST，只给 127.0.0.1 的 health-hub 用，不引 reqwest。

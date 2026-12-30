@@ -21,7 +21,25 @@ impl Tls {
         let sn = rustls_pki_types::ServerName::try_from(host.to_string())
             .map_err(|e| format!("sni: {e}"))?;
         let conn = ClientConnection::new(Arc::new(cfg), sn).map_err(|e| format!("tls: {e}"))?;
-        let tcp = TcpStream::connect((host, port)).map_err(|e| format!("tcp: {e}"))?;
+        // 逐个地址尝试，IPv4 优先：本机 IPv6 出口不通时避免卡在 SYN-SENT 几百秒
+        let addrs: Vec<std::net::SocketAddr> =
+            std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
+                .map_err(|e| format!("dns: {e}"))?
+                .collect();
+        let ordered: Vec<std::net::SocketAddr> = addrs
+            .iter()
+            .filter(|a| a.is_ipv4())
+            .cloned()
+            .chain(addrs.iter().filter(|a| a.is_ipv6()).cloned())
+            .collect();
+        let mut tcp: Option<TcpStream> = None;
+        for a in ordered {
+            if let Ok(st) = TcpStream::connect_timeout(&a, Duration::from_secs(5)) {
+                tcp = Some(st);
+                break;
+            }
+        }
+        let tcp = tcp.ok_or_else(|| "tcp: all addr failed".to_string())?;
         tcp.set_read_timeout(Some(Duration::from_secs(timeout))).ok();
         tcp.set_write_timeout(Some(Duration::from_secs(timeout))).ok();
         Ok(Tls {
@@ -221,6 +239,47 @@ Content-Type: application/json\r\nAccept: */*\r\nContent-Length: {}\r\nConnectio
             Err(e) => {
                 if all.is_empty() {
                     return Err(format!("post recv: {e}"));
+                }
+                break;
+            }
+        }
+    }
+    let pos = all
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("no header end")?;
+    Ok(String::from_utf8_lossy(&all[pos + 4..]).to_string())
+}
+
+
+/// 简易 HTTPS GET：Connection: close，一次读完，返回响应体
+pub fn https_get(
+    host: &str,
+    path_query: &str,
+    cookie: &str,
+    ua: &str,
+    timeout: u64,
+) -> Result<String, String> {
+    let mut t = Tls::connect(host, 443, timeout)?;
+    let req = format!(
+        "GET {path_query} HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nUser-Agent: {ua}\r\n\
+Accept: */*\r\nConnection: close\r\n\r\n"
+    );
+    t.send(req.as_bytes()).map_err(|e| format!("get send: {e}"))?;
+    let mut all = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        match t.recv(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                all.extend_from_slice(&tmp[..n]);
+                if all.len() > 4_000_000 {
+                    break;
+                }
+            }
+            Err(e) => {
+                if all.is_empty() {
+                    return Err(format!("get recv: {e}"));
                 }
                 break;
             }

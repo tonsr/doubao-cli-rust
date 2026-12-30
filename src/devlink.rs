@@ -478,7 +478,7 @@ fn process_tool(node: &Value, cmd: i64) {
         let path = input
             .get("path")
             .and_then(|x| x.as_str())
-            .unwrap_or(platform::home_str().as_str());
+            .unwrap_or(platform::paths().home);
         let _ = std::fs::create_dir_all(path);
         (0, format!("workspace ok: {path}"), String::new())
     } else {
@@ -583,8 +583,8 @@ fn handle_dispatch(frame: &pbbp2::Frame) {
             "protocol_version": "v1.0.0",
             "agent_id": aid.clone(),
             "info": {
-                "agent_workspace": platform::home_str(),
-                "project_directory": platform::home_str(),
+                "agent_workspace": platform::paths().home,
+                "project_directory": platform::paths().home,
                 "local_skill_paths": [],
                 "available": true
             }
@@ -827,7 +827,7 @@ pub fn start() -> ! {
         c.apiq.len(),
         c.ua
     ));
-    std::fs::create_dir_all(&platform::paths().home.clone() + "/devlink").ok();
+    std::fs::create_dir_all(platform::paths().dir).ok();
     ensure_device();
     let rd = report_device(dev());
     log(&format!(
@@ -929,11 +929,11 @@ pub fn print_devices(json_mode: bool) {
     if !json_mode {
         match std::fs::read_to_string(platform::paths().devlog) {
             Ok(t) => {
-                println!("== local ledger {platform::paths().devlog}");
+                println!("== local ledger {}", platform::paths().devlog);
                 print!("{t}");
                 println!();
             }
-            Err(_) => println!("== local ledger {platform::paths().devlog}: (empty)\n"),
+            Err(_) => println!("== local ledger {}: (empty)\n", platform::paths().devlog),
         }
     }
     let c = ctx();

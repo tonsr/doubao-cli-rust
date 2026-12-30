@@ -51,7 +51,7 @@ fn env_or(k: &str, d: &str) -> String {
 }
 
 fn domains_dir() -> String {
-    env_or("RT_DOMAINS", def_domains())
+    env_or("RT_DOMAINS", &def_domains())
 }
 
 fn port() -> u16 {
