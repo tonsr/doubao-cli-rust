@@ -138,7 +138,7 @@ pub fn body_of(cid: &str, txt: &str) -> (String, String) {
             "is_select_text": false, "resend_for_regen": false, "no_replace_for_regen": false, "scene_type": 0,
             "unique_key": uuid4(), "start_seq": 0,
             "sse_recv_event_options": {"support_chunk_delta": true}, "support_lazy_fetch_stream": true,
-            "need_create_conversation": false, "regen_query_id": [], "edit_query_id": [],
+            "need_create_conversation": cid.is_empty(), "regen_query_id": [], "edit_query_id": [],
             "regen_instruction": "", "message_from": 0, "is_ai_playground": false, "is_old_user": true,
             "queue_client_state": {"queue_enabled": true, "queue_is_empty": true, "queue_submit_mode": 2},
             "message_storage_type": 0, "connector_info_list": [],

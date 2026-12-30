@@ -26,5 +26,7 @@ pub mod platform;
 #[cfg(feature = "sign")]
 pub mod script;
 pub mod svc;
+#[cfg(feature = "sign")]
+pub mod qs;
 
 pub mod wss;
