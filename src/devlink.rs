@@ -313,7 +313,7 @@ fn ok_code(v: &Value) -> bool {
 }
 
 fn sandbox_id() -> String {
-    let g = ctx().sandbox.lock().unwrap().clone();
+    let g = ctx().sandbox.lock().unwrap_or_else(|e| e.into_inner()).clone();
     g
 }
 
@@ -332,10 +332,10 @@ fn set_agent_state(node: &Value) -> (String, String) {
     {
         let c = ctx();
         if !sid.is_empty() {
-            *c.sandbox.lock().unwrap() = sid.clone();
+            *c.sandbox.lock().unwrap_or_else(|e| e.into_inner()) = sid.clone();
         }
         if !aid.is_empty() {
-            *c.agent.lock().unwrap() = aid.clone();
+            *c.agent.lock().unwrap_or_else(|e| e.into_inner()) = aid.clone();
         }
     }
     (sid, aid)
@@ -361,22 +361,82 @@ fn ack(mid: &str) {
 }
 
 fn run_sh(cmd: &str) -> (i32, String, String) {
-    match std::process::Command::new("sh")
+    run_sh_timeout(cmd, cmd_timeout_secs())
+}
+
+pub fn cmd_timeout_secs() -> u64 {
+    std::env::var("RT_CMD_TIMEOUT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(180)
+}
+
+/// 执行 shell 命令，带超时。超时返回 rc=-9，不会被无限 hang 住（否则整条 6002 流水线都停）。
+/// stdout/stderr 走临时文件，避免管道缓冲区写满把子进程卡死。
+pub fn run_sh_timeout(cmd: &str, timeout_secs: u64) -> (i32, String, String) {
+    use std::process::{Command, Stdio};
+    let tmp = std::env::temp_dir();
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let fo = tmp.join(format!("rtpoc_out_{id}.txt"));
+    let fe = tmp.join(format!("rtpoc_err_{id}.txt"));
+    let so = match std::fs::File::create(&fo) {
+        Ok(f) => f,
+        Err(e) => return (127, String::new(), format!("tmp stdout: {e}")),
+    };
+    let se = match std::fs::File::create(&fe) {
+        Ok(f) => f,
+        Err(e) => return (127, String::new(), format!("tmp stderr: {e}")),
+    };
+    let mut child = match Command::new("sh")
         .arg("-c")
         .arg(cmd)
         .current_dir(platform::home())
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(so))
+        .stderr(Stdio::from(se))
+        .spawn()
     {
-        Ok(o) => {
-            let rc = o.status.code().unwrap_or(-1);
-            (
-                rc,
-                String::from_utf8_lossy(&o.stdout).to_string(),
-                String::from_utf8_lossy(&o.stderr).to_string(),
-            )
+        Ok(c) => c,
+        Err(e) => return (127, String::new(), format!("spawn: {e}")),
+    };
+    let start = std::time::Instant::now();
+    let mut timed_out = false;
+    let mut code: i32 = -1;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                code = st.code().unwrap_or(-1);
+                break;
+            }
+            Ok(None) => {
+                if start.elapsed().as_secs() >= timeout_secs {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    timed_out = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(e) => {
+                let _ = std::fs::read_to_string(&fo);
+                return (127, String::new(), format!("wait: {e}"));
+            }
         }
-        Err(e) => (127, String::new(), format!("spawn: {e}")),
     }
+    let out = std::fs::read_to_string(&fo).unwrap_or_default();
+    let err = std::fs::read_to_string(&fe).unwrap_or_default();
+    let _ = std::fs::remove_file(&fo);
+    let _ = std::fs::remove_file(&fe);
+    if timed_out {
+        let note = format!("[rt-poc] 命令超时 {timeout_secs}s 已被终止（RT_CMD_TIMEOUT 可调）；已回收的输出见上");
+        let joined = if out.is_empty() { note } else { format!("{out}\n{note}") };
+        return (-9, joined, err);
+    }
+    (code, out, err)
 }
 
 fn upload_result(tcid: &str, name: &str, out: &str, err: &str, rc: i32, cmd: i64) {
@@ -487,7 +547,7 @@ fn process_tool(node: &Value, cmd: i64) {
     }
     {
         let c = ctx();
-        let mut seen = c.seen.lock().unwrap();
+        let mut seen = c.seen.lock().unwrap_or_else(|e| e.into_inner());
         if seen.iter().any(|x| x == &tcid) {
             log(&format!("### 跳过重复 tcid={tcid}"));
             return;
@@ -713,13 +773,13 @@ fn report_loop() {
 fn fetch_miss_loop() {
     loop {
         std::thread::sleep(Duration::from_millis(1500));
-        let aid = ctx().agent.lock().unwrap().clone();
+        let aid = ctx().agent.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if aid.is_empty() {
             continue;
         }
         let begin = {
             let c = ctx();
-            let m = c.cursor.lock().unwrap();
+            let m = c.cursor.lock().unwrap_or_else(|e| e.into_inner());
             *m.get(&aid).unwrap_or(&0)
         };
         let r = api(
@@ -763,7 +823,34 @@ fn fetch_miss_loop() {
                     "+++ MISS cmd={cmd} name={:?} sandbox={sid:?}",
                     node.get("name")
                 ));
-                process_tool(&node, cmd);
+                let tcid_p = node
+                    .get("id")
+                    .or_else(|| node.get("tool_call_id"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let nm_p = node.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    process_tool(&node, cmd);
+                }));
+                if let Err(e) = outcome {
+                    let why = e
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| e.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown panic".to_string());
+                    log(&format!("!!! process_tool panic tcid={tcid_p}: {why}"));
+                    if !tcid_p.is_empty() {
+                        upload_result(
+                            &tcid_p,
+                            &nm_p,
+                            &format!("[rt-poc] 执行器内部异常，命令未正常完成：{why}"),
+                            "",
+                            -1,
+                            cmd,
+                        );
+                    }
+                }
                 let rc = api(
                     "/alice/office/tool_local/msg/complete",
                     &json!({"msg_id": mid}),
@@ -860,7 +947,25 @@ fn ws_loop() -> ! {
     }
 }
 
+/// 进程级 panic 兜底：把 panic 位置写进日志文件，避免线程静默死掉后无从查起。
+fn install_panic_hook() {
+    let path = platform::paths().log;
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write;
+            let _ = writeln!(f, "{ts} !!! PANIC: {info}");
+        }
+        default(info);
+    }));
+}
+
 pub fn start() -> ! {
+    install_panic_hook();
     let c = ctx();
     log(&format!(
         ">>> devlink start ck={}B apiq={}B ua={}",

@@ -145,7 +145,7 @@ impl Hub {
         let meta = req.get("meta").cloned().unwrap_or(Value::Null);
 
         {
-            let jobs = self.jobs.lock().unwrap();
+            let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(r) = jobs.get(&tag) {
                 if now_ms().saturating_sub(r.started_ms) < DEDUPE_WIN_MS {
                     return (
@@ -156,7 +156,7 @@ impl Hub {
             }
         }
         {
-            let cl = self.conv_last.lock().unwrap();
+            let cl = self.conv_last.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(t) = cl.get(&conv) {
                 let el = t.elapsed().as_millis();
                 if el < CONV_GAP_MS {
@@ -168,13 +168,13 @@ impl Hub {
             }
         }
         {
-            let mut n = self.inflight.lock().unwrap();
+            let mut n = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
             if *n >= MAX_INFLIGHT {
                 return (429, json!({"ok": false, "err": "busy", "inflight": *n, "max": MAX_INFLIGHT}));
             }
             *n += 1;
         }
-        self.conv_last.lock().unwrap().insert(conv.clone(), Instant::now());
+        self.conv_last.lock().unwrap_or_else(|e| e.into_inner()).insert(conv.clone(), Instant::now());
 
         let rec = Rec {
             tag: tag.clone(),
@@ -196,14 +196,14 @@ impl Hub {
             err: String::new(),
             meta: meta.clone(),
         };
-        self.jobs.lock().unwrap().insert(tag.clone(), rec);
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(tag.clone(), rec);
 
         let hub = self.clone();
         let tx = tx.clone();
         let tag_thread = tag.clone();
         std::thread::spawn(move || {
             hub.run(tag_thread, conv, text, hook, tmo, meta, tx);
-            let mut n = hub.inflight.lock().unwrap();
+            let mut n = hub.inflight.lock().unwrap_or_else(|e| e.into_inner());
             *n = n.saturating_sub(1);
         });
 
@@ -323,17 +323,17 @@ impl Hub {
     }
 
     fn patch<F: FnOnce(&mut Rec)>(&self, tag: &str, f: F) {
-        if let Some(r) = self.jobs.lock().unwrap().get_mut(tag) {
+        if let Some(r) = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).get_mut(tag) {
             f(r);
         }
     }
 
     pub fn get(&self, tag: &str) -> Option<Value> {
-        self.jobs.lock().unwrap().get(tag).map(|r| r.to_json())
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).get(tag).map(|r| r.to_json())
     }
 
     pub fn list(&self, n: usize) -> Value {
-        let jobs = self.jobs.lock().unwrap();
+        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let mut v: Vec<&Rec> = jobs.values().collect();
         v.sort_by(|a, b| b.started_ms.cmp(&a.started_ms));
         json!(v.iter().take(n).map(|r| r.to_json()).collect::<Vec<_>>())
@@ -376,7 +376,7 @@ impl Hub {
             }
         }
         let cutoff = now_ms().saturating_sub((KEEP_SECS as u128) * 1000);
-        self.jobs.lock().unwrap().retain(|_, r| r.started_ms >= cutoff);
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, r| r.started_ms >= cutoff);
     }
 }
 
