@@ -23,8 +23,11 @@ impl Tls {
                 match std::fs::read(path) {
                     Ok(data) => {
                         let mut n = 0usize;
-                        for cert in rustls_pemfile::certs(&mut &data[..]).flatten() {
-                            if roots.add(cert).is_ok() {
+                        for der in pem_certs(&data) {
+                            if roots
+                                .add(rustls_pki_types::CertificateDer::from(der))
+                                .is_ok()
+                            {
                                 n += 1;
                             }
                         }
@@ -311,4 +314,66 @@ Accept: */*\r\nConnection: close\r\n\r\n"
         .position(|w| w == b"\r\n\r\n")
         .ok_or("no header end")?;
     Ok(String::from_utf8_lossy(&all[pos + 4..]).to_string())
+}
+
+/// 极简 PEM 证书提取：不引入额外依赖（离线/容器里也能编）。
+/// 抓 `-----BEGIN CERTIFICATE-----` … `-----END CERTIFICATE-----`，去空白后 base64 解码。
+fn pem_certs(data: &[u8]) -> Vec<Vec<u8>> {
+    let text = String::from_utf8_lossy(data);
+    let mut out = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut inside = false;
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with("-----BEGIN") && l.contains("CERTIFICATE") {
+            inside = true;
+            cur.clear();
+            continue;
+        }
+        if l.starts_with("-----END") && l.contains("CERTIFICATE") {
+            if inside {
+                if let Some(b) = b64_decode(&cur) {
+                    if !b.is_empty() {
+                        out.push(b);
+                    }
+                }
+            }
+            inside = false;
+            cur.clear();
+            continue;
+        }
+        if inside {
+            cur.extend(l.bytes().filter(|c| !c.is_ascii_whitespace()));
+        }
+    }
+    out
+}
+
+fn b64_decode(s: &[u8]) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u8> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        })
+    }
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for &c in s {
+        if c == b'=' {
+            break;
+        }
+        let v = val(c)? as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
 }

@@ -1097,7 +1097,12 @@ pub fn remove_device(target: &str) {
     match wss::https_get(API_HOST, &url, &c.ck, &c.ua, 25) {
         Ok(txt) => {
             if let Ok(v) = serde_json::from_str::<Value>(txt.trim()) {
-                let d = v.get("data").cloned().unwrap_or(Value::Null);
+                // detail 的真实结构是 data.device，兼容 data 直挂的情况
+                let d = v
+                    .pointer("/data/device")
+                    .cloned()
+                    .or_else(|| v.get("data").cloned())
+                    .unwrap_or(Value::Null);
                 println!(
                     "== 复查 detail: exists={} authorized={:?} enable_control={:?} is_online={:?}",
                     !d.is_null(),
