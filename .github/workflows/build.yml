@@ -1,0 +1,101 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64,        os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { name: linux-x86_64-musl,   os: ubuntu-22.04, target: x86_64-unknown-linux-musl }
+          - { name: linux-aarch64,       os: ubuntu-22.04, target: aarch64-unknown-linux-gnu, cross: gcc-aarch64-linux-gnu }
+          - { name: linux-armv7,         os: ubuntu-22.04, target: armv7-unknown-linux-musleabihf, cross: gcc-arm-linux-gnueabihf }
+          - { name: macos-x86_64,        os: macos-13,     target: x86_64-apple-darwin }
+          - { name: macos-arm64,         os: macos-14,     target: aarch64-apple-darwin }
+          - { name: windows-x86_64,      os: windows-2022, target: x86_64-pc-windows-msvc }
+          - { name: android-armv7,       os: ubuntu-22.04, target: armv7-linux-androideabi,    android: armv7 }
+          - { name: android-arm64,       os: ubuntu-22.04, target: aarch64-linux-android,      android: arm64 }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: 交叉编译依赖（Linux 异构）
+        if: matrix.cross
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.cross }}
+
+      - name: 配置 Linux 交叉链接器
+        if: matrix.cross
+        run: |
+          case "${{ matrix.target }}" in
+            aarch64-unknown-linux-gnu)
+              echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
+              echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> $GITHUB_ENV ;;
+            armv7-unknown-linux-musleabihf)
+              echo "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=arm-linux-gnueabihf-gcc" >> $GITHUB_ENV
+              echo "CC_armv7_unknown_linux_musleabihf=arm-linux-gnueabihf-gcc" >> $GITHUB_ENV ;;
+          esac
+
+      - name: 配置 Android NDK
+        if: matrix.android
+        run: |
+          NDK="$ANDROID_NDK_LATEST_HOME"
+          echo "NDK=$NDK" >> $GITHUB_ENV
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          if [ "${{ matrix.android }}" = "armv7" ]; then
+            API=28
+            CLANG="$TC/armv7a-linux-androideabi$API-clang"
+            {
+              echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$CLANG"
+              echo "CC_armv7_linux_androideabi=$CLANG"
+              echo "CXX_armv7_linux_androideabi=$CLANG"
+              echo "AR_armv7_linux_androideabi=$TC/llvm-ar"
+            } >> $GITHUB_ENV
+          else
+            API=28
+            CLANG="$TC/aarch64-linux-android$API-clang"
+            {
+              echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CLANG"
+              echo "CC_aarch64_linux_android=$CLANG"
+              echo "CXX_aarch64_linux_android=$CLANG"
+              echo "AR_aarch64_linux_android=$TC/llvm-ar"
+            } >> $GITHUB_ENV
+          fi
+
+      - name: 构建（默认不含内嵌 QuickJS）
+        run: cargo build --release --bin rt-poc --target ${{ matrix.target }}
+
+      - name: 构建签名服务（仅 Linux/macOS）
+        if: matrix.os != 'windows-2022' && !matrix.android
+        run: cargo build --release --bin rt-poc-sign --features sign --target ${{ matrix.target }}
+
+      - name: 打包产物
+        shell: bash
+        run: |
+          ext=""
+          [[ "${{ matrix.target }}" == *windows* ]] && ext=".exe"
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/rt-poc$ext" "dist/rt-poc-${{ matrix.name }}$ext" || exit 1
+          if [ -f "target/${{ matrix.target }}/release/rt-poc-sign$ext" ]; then
+            cp "target/${{ matrix.target }}/release/rt-poc-sign$ext" "dist/rt-poc-sign-${{ matrix.name }}$ext"
+          fi
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error

@@ -1,0 +1,10 @@
+/target
+/qjs-prebuilt
+*.o
+# 豆包前端签名 JS 不入库（第三方产物，按 README 自备）
+/assets/*.js
+!/assets/.gitkeep
+# 本地调试产物
+*.log
+*.bak
+*.bak.*

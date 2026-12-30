@@ -1,0 +1,39 @@
+[package]
+name = "rt-poc"
+version = "0.1.0"
+edition = "2021"
+description = "豆包设备侧本地循环的轻量复刻：设备上报 + WS 长连接 + 工具调用执行 + 结果回传"
+license = "MIT"
+repository = "https://github.com/tonsr/doubao-cli-rust"
+
+[lib]
+name = "rtpoc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rt-poc"
+path = "src/main.rs"
+
+[[bin]]
+name = "rt-poc-sign"
+path = "src/bin/sign.rs"
+required-features = ["sign"]
+
+[features]
+default = []
+# 内嵌 QuickJS 的签名服务（rt-poc-sign）。需要能编 quickjs 的 C 工具链（Unix/cc）。
+sign = []
+
+[dependencies]
+serde_json = "1"
+libc = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+rustls-pki-types = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

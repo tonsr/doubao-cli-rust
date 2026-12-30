@@ -1,0 +1,234 @@
+// wss.rs: rustls 传输 + WebSocket 客户端 + 简易 HTTPS POST
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustls::{ClientConnection, StreamOwned};
+
+pub struct Tls {
+    s: StreamOwned<ClientConnection, TcpStream>,
+}
+
+impl Tls {
+    pub fn connect(host: &str, port: u16, timeout: u64) -> Result<Tls, String> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let sn = rustls_pki_types::ServerName::try_from(host.to_string())
+            .map_err(|e| format!("sni: {e}"))?;
+        let conn = ClientConnection::new(Arc::new(cfg), sn).map_err(|e| format!("tls: {e}"))?;
+        let tcp = TcpStream::connect((host, port)).map_err(|e| format!("tcp: {e}"))?;
+        tcp.set_read_timeout(Some(Duration::from_secs(timeout))).ok();
+        tcp.set_write_timeout(Some(Duration::from_secs(timeout))).ok();
+        Ok(Tls {
+            s: StreamOwned::new(conn, tcp),
+        })
+    }
+
+    pub fn send(&mut self, b: &[u8]) -> std::io::Result<()> {
+        self.s.write_all(b)?;
+        self.s.flush()
+    }
+
+    pub fn recv(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.s.read(buf)
+    }
+}
+
+pub fn rand_bytes(n: usize) -> Vec<u8> {
+    let mut b = vec![0u8; n];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut b);
+    }
+    b
+}
+
+const B64C: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn b64(b: &[u8]) -> String {
+    let mut s = String::new();
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            s.push(B64C[((n >> (18 - i * 6)) & 63) as usize] as char);
+        }
+    }
+    s
+}
+
+pub fn uuid4() -> String {
+    let b = rand_bytes(16);
+    let mut s = String::new();
+    for (i, x) in b.iter().enumerate() {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            s.push('-');
+        }
+        s.push_str(&format!("{:02x}", x));
+    }
+    s
+}
+
+pub struct Ws {
+    t: Tls,
+    buf: Vec<u8>,
+}
+
+impl Ws {
+    pub fn connect(host: &str, path_query: &str, cookie: &str, ua: &str) -> Result<Ws, String> {
+        let mut t = Tls::connect(host, 443, 5)?;
+        let key = b64(&rand_bytes(16));
+        let req = format!(
+            "GET {path_query} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: pbbp2\r\n\
+Origin: chrome://doubao-js-runtime\r\nCookie: {cookie}\r\nUser-Agent: {ua}\r\n\r\n"
+        );
+        t.send(req.as_bytes()).map_err(|e| format!("hs send: {e}"))?;
+        let mut head = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = t.recv(&mut tmp).map_err(|e| format!("hs recv: {e}"))?;
+            if n == 0 {
+                return Err("hs closed".into());
+            }
+            head.extend_from_slice(&tmp[..n]);
+            if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+            if head.len() > 65536 {
+                return Err("hs too long".into());
+            }
+        }
+        let line = String::from_utf8_lossy(&head)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if !line.contains("101") {
+            let full = String::from_utf8_lossy(&head).replace("\r\n", " | ");
+            return Err(format!(
+                "handshake: {line} :: {}",
+                full.chars().take(400).collect::<String>()
+            ));
+        }
+        Ok(Ws {
+            t,
+            buf: Vec::new(),
+        })
+    }
+
+    fn fill(&mut self, n: usize) -> Result<(), String> {
+        let mut tmp = [0u8; 8192];
+        while self.buf.len() < n {
+            match self.t.recv(&mut tmp) {
+                Ok(0) => return Err("ws closed".into()),
+                Ok(r) => self.buf.extend_from_slice(&tmp[..r]),
+                Err(e) => {
+                    let s = e.to_string();
+                    if self.buf.is_empty()
+                        && (s.contains("timed out")
+                            || s.contains("Would block")
+                            || s.contains("temporarily")
+                            || s.contains("Try again")
+                            || s.contains("os error 11"))
+                    {
+                        return Err("idle".into());
+                    }
+                    return Err(format!("ws recv: {e}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn send_frame(&mut self, op: u8, payload: &[u8]) -> Result<(), String> {
+        let mut o = Vec::new();
+        o.push(0x80 | op);
+        let n = payload.len();
+        if n < 126 {
+            o.push(0x80 | n as u8);
+        } else if n < 65536 {
+            o.push(0x80 | 126);
+            o.extend_from_slice(&(n as u16).to_be_bytes());
+        } else {
+            o.push(0x80 | 127);
+            o.extend_from_slice(&(n as u64).to_be_bytes());
+        }
+        let mask = rand_bytes(4);
+        o.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            o.push(b ^ mask[i % 4]);
+        }
+        self.t.send(&o).map_err(|e| format!("ws send: {e}"))
+    }
+
+    pub fn recv_frame(&mut self) -> Result<(u8, Vec<u8>), String> {
+        self.fill(2)?;
+        let op = self.buf[0] & 0x0f;
+        let mut ln = (self.buf[1] & 0x7f) as usize;
+        let mut off = 2usize;
+        if ln == 126 {
+            self.fill(4)?;
+            ln = u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize;
+            off = 4;
+        } else if ln == 127 {
+            self.fill(10)?;
+            let mut a = [0u8; 8];
+            a.copy_from_slice(&self.buf[2..10]);
+            ln = u64::from_be_bytes(a) as usize;
+            off = 10;
+        }
+        self.fill(off + ln)?;
+        let data = self.buf[off..off + ln].to_vec();
+        self.buf.drain(..off + ln);
+        Ok((op, data))
+    }
+}
+
+/// 简易 HTTPS POST：Connection: close，一次读完，返回响应体
+pub fn https_post(
+    host: &str,
+    path_query: &str,
+    cookie: &str,
+    ua: &str,
+    body: &str,
+    timeout: u64,
+) -> Result<String, String> {
+    let mut t = Tls::connect(host, 443, timeout)?;
+    let req = format!(
+        "POST {path_query} HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nUser-Agent: {ua}\r\n\
+Content-Type: application/json\r\nAccept: */*\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    t.send(req.as_bytes()).map_err(|e| format!("post send: {e}"))?;
+    let mut all = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        match t.recv(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                all.extend_from_slice(&tmp[..n]);
+                if all.len() > 4_000_000 {
+                    break;
+                }
+            }
+            Err(e) => {
+                if all.is_empty() {
+                    return Err(format!("post recv: {e}"));
+                }
+                break;
+            }
+        }
+    }
+    let pos = all
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("no header end")?;
+    Ok(String::from_utf8_lossy(&all[pos + 4..]).to_string())
+}

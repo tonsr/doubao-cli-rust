@@ -1,0 +1,12 @@
+services:
+  rt-poc:
+    build: .
+    container_name: rt-poc
+    restart: unless-stopped
+    environment:
+      RT_DEVLINK: "1"
+      # RT_HOME: /data
+    volumes:
+      # 只读挂凭证目录（dev.txt / ak.txt / ck.txt / apiq.txt / ua.txt / devname.txt）
+      - ./devlink:/data/devlink:ro
+    # 设备执行器不需要对外端口；8399 本地 HTTP 只在签名服务模式使用

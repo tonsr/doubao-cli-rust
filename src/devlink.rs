@@ -1,0 +1,975 @@
+// devlink.rs: 复刻 doubao-cli 设备侧本地循环（WS 在线 + 6002/6003 执行 + 结果上报）
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use crate::pbbp2;
+use crate::platform;
+use crate::wss;
+
+const HOST: &str = "wss100-normal.doubao.com";
+const API_HOST: &str = "www.doubao.com";
+// 不再内置任何真实 device_id：没有 dev.txt 就明确报错，避免把你的设备身份带进别人的部署
+const FALLBACK_DEV: &str = "";
+static DEV: OnceLock<String> = OnceLock::new();
+
+fn dev() -> &'static str {
+    DEV.get().map(|s| s.as_str()).unwrap_or("")
+}
+/// pc_uuid 由凭证目录里的 pc_uuid.txt 决定，缺省为空（服务端不强制）
+const PC_UUID_DEFAULT: &str = "";
+fn pc_uuid() -> String {
+    std::fs::read_to_string(&platform::paths().pcuuid)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| PC_UUID_DEFAULT.to_string())
+}
+
+const APP: i64 = 1072024;
+const AID_WS: &str = "482431";
+const FPID: &str = "1289";
+// WS 握手用的是 launch 下发的 data.config.ws_access_key_v2（与 device_id 一对一），
+// 这里仅作拿不到时的兜底（老设备 49904049749048 的 v2）。
+// 兜底的 ws_access_key：留空，正常情况下都由 launch 下发
+const AK_FALLBACK: &str = "";
+static AKM: Mutex<Option<String>> = Mutex::new(None);
+
+fn ak() -> String {
+    AKM.lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| AK_FALLBACK.to_string())
+}
+
+/// 用 cookie 调 /alice/user/launch 取当前 device 对应的 ws_access_key_v2，并落盘缓存。
+/// device_id 换了或服务端轮换 key 时都能自动跟上，避免 417。
+fn refresh_ak() {
+    let d = dev();
+    if d.is_empty() {
+        return;
+    }
+    if let Ok(raw) = std::fs::read_to_string(platform::paths().ak) {
+        let s = raw.trim().to_string();
+        if s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+            if let Ok(mut g) = AKM.lock() {
+                *g = Some(s.clone());
+            }
+            log(&format!("=== 复用本地 ak={s}"));
+        }
+    }
+    let pq = format!("/alice/user/launch?{}", apiq_with_dev(d));
+    let c = ctx();
+    match wss::https_post(API_HOST, &pq, &c.ck, &c.ua, "{}", 20) {
+        Ok(txt) => {
+            if let Ok(v) = serde_json::from_str::<Value>(txt.trim()) {
+                if let Some(k) = v
+                    .pointer("/data/config/ws_access_key_v2")
+                    .and_then(|x| x.as_str())
+                {
+                    if k.len() == 32 {
+                        let changed = ak() != k;
+                        let _ = std::fs::write(platform::paths().ak, k);
+                        if let Ok(mut g) = AKM.lock() {
+                            *g = Some(k.to_string());
+                        }
+                        log(&format!(
+                            "+++ launch 下发 ws_access_key_v2={k}（{}）",
+                            if changed { "已更新" } else { "无变化" }
+                        ));
+                        return;
+                    }
+                }
+            }
+            log("!!! launch 未返回 ws_access_key_v2");
+        }
+        Err(e) => log(&format!("!!! launch 失败: {e}")),
+    }
+}
+const SVC_DISPATCH: u64 = 33555736;
+const SVC_IM: u64 = 33554695;
+
+/// 设备台账：注册/复用/回退都落一行，避免重复注册后查不到
+fn record_dev(id: &str, source: &str, note: &str) {
+    use std::io::Write as _;
+    const HDR: &str = "ts\tdevice_id\tsource\tnote\tpc_uuid";
+    if std::fs::metadata(platform::paths().devlog).is_err() {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(platform::paths().devlog)
+        {
+            let _ = writeln!(f, "{HDR}");
+        }
+    }
+    if let Ok(txt) = std::fs::read_to_string(platform::paths().devlog) {
+        for line in txt.lines() {
+            let mut it = line.split('\t');
+            let _ = it.next();
+            if it.next() == Some(id) && it.next() == Some(source) {
+                return;
+            }
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(platform::paths().devlog)
+    {
+        let _ = writeln!(f, "{}\t{}\t{}\t{}\t{}", now_ts(), id, source, note, pc_uuid());
+    }
+}
+
+fn log(msg: &str) {
+    eprintln!("[devlink] {msg}");
+    use std::io::Write as _;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&platform::paths().log)
+    {
+        let _ = writeln!(f, "{} {msg}", now_ts());
+    }
+}
+
+fn now_ts() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{secs}")
+}
+
+struct Ctx {
+    ck: String,
+    apiq: String,
+    ua: String,
+    sandbox: Mutex<String>,
+    agent: Mutex<String>,
+    cursor: Mutex<HashMap<String, u64>>,
+    seen: Mutex<Vec<String>>,
+}
+
+fn ctx() -> &'static Ctx {
+    static C: OnceLock<Ctx> = OnceLock::new();
+    C.get_or_init(|| {
+        let rd = |p: &str| {
+            std::fs::read_to_string(p)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        };
+        Ctx {
+            ck: rd(&platform::paths().ck),
+            apiq: rd(&platform::paths().apiq),
+            ua: rd(&platform::paths().ua),
+            sandbox: Mutex::new(String::new()),
+            agent: Mutex::new(String::new()),
+            cursor: Mutex::new(HashMap::new()),
+            seen: Mutex::new(Vec::new()),
+        }
+    })
+}
+
+fn api(path: &str, body: &Value, timeout: u64) -> Value {
+    let c = ctx();
+    let pq = format!("{path}?{}", apiq_with_dev(dev()));
+    let s = body.to_string();
+    match wss::https_post(API_HOST, &pq, &c.ck, &c.ua, &s, timeout) {
+        Ok(txt) => {
+            let txt = txt.trim().trim_start_matches(|ch: char| ch.is_whitespace()).to_string();
+            match serde_json::from_str::<Value>(&txt) {
+                Ok(v) => v,
+                Err(_) => json!({"code": -1, "_raw": txt.chars().take(300).collect::<String>()}),
+            }
+        }
+        Err(e) => json!({"code": -2, "_err": e}),
+    }
+}
+
+fn apiq_with_dev(d: &str) -> String {
+    let q = &ctx().apiq;
+    let mut out: Vec<String> = Vec::new();
+    for part in q.split('&') {
+        if part.starts_with("device_id=") {
+            out.push(format!("device_id={d}"));
+        } else if part.starts_with("fp=verify_") {
+            out.push(format!("fp=verify_{d}"));
+        } else {
+            out.push(part.to_string());
+        }
+    }
+    out.join("&")
+}
+
+fn report_device(d: &str) -> Value {
+    let pc_uuid = std::fs::read_to_string(&platform::paths().pcuuid)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "dfbbd07a2d034f70873b3cc5dce10281".to_string());
+    let devname = std::fs::read_to_string(&platform::paths().devname)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "doubao-cli".to_string())
+        });
+    let body = json!({
+        "device_name": devname,
+        "device_type": "pc",
+        "os_name": "Linux",
+        "os_version": "6.12.120",
+        "pc_version": "2.42.1",
+        "supported_req_cmds": [100, 200, 600, 2000, 3000, 4000, 5000, 5001, 5002, 5003, 5004,
+                               6000, 6001, 6002, 6003, 6004, 6005, 10000, 11000, 11002],
+        "enable_ws_multi_env": "1",
+        "device_class": 2,
+        "pc_uuid": pc_uuid
+    });
+    let pq = format!("/alice/dispatch/report_device?{}", apiq_with_dev(d));
+    let s = body.to_string();
+    match wss::https_post(API_HOST, &pq, &ctx().ck, &ctx().ua, &s, 25) {
+        Ok(txt) => {
+            let t = txt.trim().to_string();
+            match serde_json::from_str::<Value>(&t) {
+                Ok(v) => v,
+                Err(_) => json!({"code": -1, "_raw": t.chars().take(240).collect::<String>()}),
+            }
+        }
+        Err(e) => json!({"code": -2, "_err": e}),
+    }
+}
+
+fn ensure_device() {
+    if let Ok(raw) = std::fs::read_to_string(platform::paths().dev) {
+        let s = raw.trim().to_string();
+        if s.len() >= 10 && s.len() <= 20 && s.chars().all(|c| c.is_ascii_digit()) {
+            record_dev(&s, "reuse-dev.txt", "启动复用本地已注册 id");
+            let _ = DEV.set(s.clone());
+            log(&format!("=== 复用本地 device_id={s}"));
+            return;
+        }
+        log(&format!("!!! dev.txt 内容非法（{s:?}）"));
+    } else {
+        log("!!! 本地无 dev.txt");
+    }
+    // 自造 device_id 能建档案（report_device code 0），但 WS 网关会回
+    // 417 authentication failed —— 网关只认已授权绑定的设备，不认新档案。
+    // 故默认回退到内置可用 device_id；仅在显式要求时尝试注册。
+    if std::env::var("RT_DEV_AUTOREG").ok().as_deref() == Some("1") {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let salt = (ms / 7) % 10;
+        let newid = format!("{ms}{salt}");
+        log(&format!(">>> RT_DEV_AUTOREG=1，report_device 注册 device_id={newid}"));
+        let r = report_device(&newid);
+        let brief: String = r.to_string().chars().take(200).collect();
+        if ok_code(&r) {
+            record_dev(&newid, "self-register", "RT_DEV_AUTOREG=1 自造 id（dispatch 可能不认）");
+            log(&format!("+++ 注册成功 :: {brief}（注意：WS 可能仍 417）"));
+        } else {
+            log(&format!("!!! 注册失败 :: {brief}"));
+        }
+        let _ = std::fs::write(platform::paths().dev, &newid);
+        let _ = DEV.set(newid);
+        return;
+    }
+    log(&format!(
+        ">>> 回退内置 device_id={FALLBACK_DEV}（自造 id 上不了 WS）"
+    ));
+    match std::fs::write(platform::paths().dev, FALLBACK_DEV) {
+        Ok(_) => log("+++ 已写回 dev.txt"),
+        Err(e) => log(&format!("!!! 写 dev.txt 失败: {e}")),
+    }
+    record_dev(FALLBACK_DEV, "fallback", "dev.txt 缺失/非法，回退内置 id");
+    let _ = DEV.set(FALLBACK_DEV.to_string());
+}
+
+fn ok_code(v: &Value) -> bool {
+    match v.get("code") {
+        Some(Value::Number(n)) => n.as_i64() == Some(0),
+        Some(Value::String(s)) => s == "0",
+        _ => true,
+    }
+}
+
+fn sandbox_id() -> String {
+    let g = ctx().sandbox.lock().unwrap().clone();
+    g
+}
+
+fn set_agent_state(node: &Value) -> (String, String) {
+    let am = node.get("agent_meta").cloned().unwrap_or(json!({}));
+    let sid = am
+        .get("sandbox_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let aid = am
+        .get("agent_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    {
+        let c = ctx();
+        if !sid.is_empty() {
+            *c.sandbox.lock().unwrap() = sid.clone();
+        }
+        if !aid.is_empty() {
+            *c.agent.lock().unwrap() = aid.clone();
+        }
+    }
+    (sid, aid)
+}
+
+fn msg_id_of(am: &Value) -> String {
+    am.get("msg_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn ack(mid: &str) {
+    if mid.is_empty() {
+        return;
+    }
+    let r = api(
+        "/alice/office/tool_local/msg/ack",
+        &json!({"msg_ids": [mid]}),
+        10,
+    );
+    log(&format!("<<< ACK code={}", r.get("code").unwrap_or(&json!(null))));
+}
+
+fn run_sh(cmd: &str) -> (i32, String, String) {
+    match std::process::Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(platform::home())
+        .output()
+    {
+        Ok(o) => {
+            let rc = o.status.code().unwrap_or(-1);
+            (
+                rc,
+                String::from_utf8_lossy(&o.stdout).to_string(),
+                String::from_utf8_lossy(&o.stderr).to_string(),
+            )
+        }
+        Err(e) => (127, String::new(), format!("spawn: {e}")),
+    }
+}
+
+fn upload_result(tcid: &str, name: &str, out: &str, err: &str, rc: i32, cmd: i64) {
+    let mut text = out.to_string();
+    if !err.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(err);
+    }
+    let text = text.chars().take(20000).collect::<String>();
+    if cmd == 6003 {
+        let mut cr = json!({"id": tcid, "code": if rc == 0 {0} else {1}});
+        if !err.is_empty() {
+            cr["message"] = json!(err.chars().take(2000).collect::<String>());
+        }
+        cr["result"] = json!(json!({"output": text}).to_string());
+        let r = api(
+            "/alice/office/tool_local/upload_command_result",
+            &json!({"device_id": dev(), "command_result": cr}),
+            25,
+        );
+        log(&format!(
+            "<<< cmd_result -> {}",
+            r.to_string().chars().take(160).collect::<String>()
+        ));
+        if ok_code(&r) {
+            return;
+        }
+    }
+    let sid = sandbox_id();
+    if sid.is_empty() {
+        log(&format!("!!! 无 sandbox_id，跳过 tcid={tcid}"));
+        return;
+    }
+    let tr = json!({
+        "id": tcid,
+        "name": if name.is_empty() {"Bash"} else {name},
+        "tool_call_id": tcid,
+        "content": [{"type": "text", "text": text}],
+        "is_skip": false,
+        "exit_code": rc,
+        "is_error": rc != 0
+    });
+    let r = api(
+        "/alice/office/tool_local/upload_tool_call_result",
+        &json!({"sandbox_id": sid, "tool_result": tr, "device_id": dev()}),
+        25,
+    );
+    log(&format!(
+        "<<< tool_result v1 -> {}",
+        r.to_string().chars().take(160).collect::<String>()
+    ));
+    if ok_code(&r) {
+        log("<<< tool_result v1 成功");
+        return;
+    }
+    let r2 = api(
+        "/alice/office/tool_local/upload_tool_call_result_v2",
+        &json!({"sandbox_id": sid, "tool_result": tr, "device_id": dev()}),
+        25,
+    );
+    log(&format!(
+        "<<< tool_result v2 -> {}",
+        r2.to_string().chars().take(160).collect::<String>()
+    ));
+}
+
+fn process_tool(node: &Value, cmd: i64) {
+    let name = node.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let tcid = node
+        .get("id")
+        .or_else(|| node.get("tool_call_id"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    if tcid.is_empty() {
+        log("!!! 无 tool_call_id，跳过");
+        return;
+    }
+    {
+        let c = ctx();
+        let mut seen = c.seen.lock().unwrap();
+        if seen.iter().any(|x| x == &tcid) {
+            log(&format!("### 跳过重复 tcid={tcid}"));
+            return;
+        }
+        seen.push(tcid.clone());
+        if seen.len() > 500 {
+            seen.drain(..200);
+        }
+    }
+    let input = node.get("input").cloned().unwrap_or(json!({}));
+    let input: Value = match input {
+        Value::String(s) => serde_json::from_str(&s).unwrap_or(json!({"command": s})),
+        v => v,
+    };
+    let cmdline = input
+        .get("command")
+        .or_else(|| input.get("cmd"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    log(&format!(
+        "### TOOL name={name:?} tcid={tcid:?} cmd={}",
+        cmdline.chars().take(200).collect::<String>()
+    ));
+    let (rc, out, err) = if !cmdline.is_empty() {
+        run_sh(&cmdline)
+    } else if name == "local.workspace.apply" {
+        let path = input
+            .get("path")
+            .and_then(|x| x.as_str())
+            .unwrap_or(platform::home_str().as_str());
+        let _ = std::fs::create_dir_all(path);
+        (0, format!("workspace ok: {path}"), String::new())
+    } else {
+        (0, format!("(unsupported tool: {name})"), String::new())
+    };
+    log(&format!(
+        "### 执行 rc={rc} out={}",
+        out.chars().take(200).collect::<String>().replace('\n', " ")
+    ));
+    upload_result(&tcid, &name, &out, &err, rc, cmd);
+}
+
+fn handle_dispatch(frame: &pbbp2::Frame) {
+    let mid = frame.header(":x_frontier_msg_id");
+    let txt = frame.payload_str();
+    if mid.starts_with("send_command_result:") {
+        return;
+    }
+    let pl: Value = match serde_json::from_str(&txt) {
+        Ok(v) => v,
+        Err(_) => {
+            log(&format!("=== 非 JSON payload len={}", txt.len()));
+            return;
+        }
+    };
+    let cmd = pl.get("command").and_then(|x| x.as_i64()).unwrap_or(-1);
+    let cid = pl
+        .get("command_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    log(&format!("=== CMD command={cmd} cid={cid}"));
+
+    if cmd == 200 && !cid.is_empty() {
+        let resp = json!({
+            "body": {"get_meta_response": {
+                "authorization_mode_list": [0],
+                "authorization_selected_mode": 0,
+                "folders": [],
+                "pc_version": "2.42.1",
+                "skills": [],
+                "suggestion_skills": []
+            }},
+            "command": 200,
+            "command_id": cid,
+            "error_code": 0,
+            "ext": {},
+            "source_app_id": APP,
+            "source_device_id": dev()
+        });
+        reply(&cid, &resp);
+        log("<<< 已回 get_meta_response（空 skills）");
+        return;
+    }
+
+    let key = match cmd {
+        6001 => "init_agent_env",
+        6002 => "tool_call",
+        6003 => "cmd_call",
+        6004 => "agent_finished",
+        6005 => "agent_reconnect",
+        _ => "",
+    };
+    if cmd == 400 {
+        // device_status_change_<uid>_<dev>_<online_1|online_0|enable_control>_<ts>
+        // 服务端只通知状态变更；先留完整 payload 便于判断是否要回执。
+        log(&format!(
+            "    [400] cid={cid} payload={}",
+            txt.chars().take(600).collect::<String>()
+        ));
+        return;
+    }
+    if key.is_empty() {
+        return;
+    }
+    let node = pl
+        .get("body")
+        .and_then(|b| b.get(key))
+        .cloned()
+        .unwrap_or(json!({}));
+    let (sid, aid) = set_agent_state(&node);
+    let am = node.get("agent_meta").cloned().unwrap_or(json!({}));
+    let mid2 = msg_id_of(&am);
+    log(&format!(
+        "    [{key}] status={:?} agent={aid:?} sandbox={sid:?}",
+        node.get("status")
+    ));
+    if !mid2.is_empty() {
+        ack(&mid2);
+    }
+    if cmd == 6001 {
+        let r = api(
+            "/alice/dispatch/setting/user",
+            &json!({"enable_control": true, "ext": {}, "sandbox_init_success": true}),
+            15,
+        );
+        log(&format!(
+            "<<< setting/user -> {}",
+            r.to_string().chars().take(120).collect::<String>()
+        ));
+        let rep = json!({
+            "protocol_version": "v1.0.0",
+            "agent_id": aid.clone(),
+            "info": {
+                "agent_workspace": platform::home_str(),
+                "project_directory": platform::home_str(),
+                "local_skill_paths": [],
+                "available": true
+            }
+        });
+        let r2 = api("/alice/office/tool_local/sandbox_info_report", &rep, 15);
+        log(&format!(
+            "<<< sandbox_info_report available=true -> {}",
+            r2.to_string().chars().take(160).collect::<String>()
+        ));
+    }
+    if cmd == 6001 || cmd == 6004 || cmd == 6005 {
+        if !cid.is_empty() {
+            let mut inner = node.clone();
+            inner["status"] = json!(2);
+            let resp = json!({
+                "body": {key: inner},
+                "command": cmd,
+                "command_id": cid,
+                "error_code": 0,
+                "ext": {},
+                "source_app_id": pl.get("source_app_id").cloned().unwrap_or(json!(APP)),
+                "source_device_id": pl.get("source_device_id").cloned().unwrap_or(json!(dev()))
+            });
+            reply(&cid, &resp);
+            let cr = api(
+                "/alice/office/tool_local/upload_command_result",
+                &json!({"device_id": dev(), "command_result": {"id": cid, "code": 0}}),
+                20,
+            );
+            log(&format!(
+                "<<< finished cmd_result({cmd}) -> {}",
+                cr.to_string().chars().take(120).collect::<String>()
+            ));
+        }
+    }
+    if cmd == 6002 || cmd == 6003 {
+        log(&format!(
+            "### WS 通知 cmd={cmd} name={:?}，执行交由 fetch_miss",
+            node.get("name")
+        ));
+    }
+}
+
+static OUT: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+fn reply(cid: &str, resp: &Value) {
+    let body = pbbp2::encode(
+        0,
+        0,
+        SVC_DISPATCH,
+        0,
+        &[(":x_frontier_msg_id", format!("send_command_result:{cid}"))],
+        resp.to_string().as_bytes(),
+    );
+    if let Ok(mut g) = OUT.lock() {
+        g.push(body);
+    }
+}
+
+/// 周期 report_device：UI 的在线状态只认这个接口的上报时间，
+/// 启动时只报一次会导致设备列表显示离线（WS 明明连着）。
+fn report_loop() {
+    let mut n: u64 = 0;
+    loop {
+        std::thread::sleep(Duration::from_secs(30));
+        let d = dev().to_string();
+        if d.is_empty() {
+            continue;
+        }
+        n += 1;
+        let r = report_device(&d);
+        if ok_code(&r) {
+            // 成功不刷屏：每 10 分钟留一条可见记录
+            if n % 20 == 0 {
+                log(&format!("<<< 周期 report_device ok（第 {n} 次）dev={d}"));
+            }
+        } else {
+            log(&format!(
+                "!!! 周期 report_device 失败 -> {}",
+                r.to_string().chars().take(160).collect::<String>()
+            ));
+        }
+    }
+}
+
+fn fetch_miss_loop() {
+    loop {
+        std::thread::sleep(Duration::from_millis(1500));
+        let aid = ctx().agent.lock().unwrap().clone();
+        if aid.is_empty() {
+            continue;
+        }
+        let begin = {
+            let c = ctx();
+            let m = c.cursor.lock().unwrap();
+            *m.get(&aid).unwrap_or(&0)
+        };
+        let r = api(
+            "/alice/office/tool_local/msg/fetch_agent_miss",
+            &json!({"agent_id": aid, "agent_type": "main_agent", "begin_seq": begin, "limit": 50}),
+            15,
+        );
+        let d = r.get("data").cloned().unwrap_or(json!({}));
+        if let Some(nxt) = d.get("next_seq").and_then(|x| x.as_i64()) {
+            ctx()
+                .cursor
+                .lock()
+                .unwrap()
+                .insert(aid.clone(), nxt.max(0) as u64);
+        }
+        let msgs = d.get("msgs").cloned().unwrap_or(json!([]));
+        if let Some(arr) = msgs.as_array() {
+            for m in arr {
+                let body = m.get("body").cloned().unwrap_or(json!({}));
+                let node = body
+                    .get("cmd_call")
+                    .or_else(|| body.get("tool_call"))
+                    .cloned();
+                let node = match node {
+                    Some(n) => n,
+                    None => continue,
+                };
+                let am = node.get("agent_meta").cloned().unwrap_or(json!({}));
+                let mid = msg_id_of(&am);
+                let cmd = m
+                    .get("command")
+                    .and_then(|x| x.as_i64())
+                    .or_else(|| body.get("command").and_then(|x| x.as_i64()))
+                    .unwrap_or(if body.get("tool_call").is_some() { 6002 } else { 6003 });
+                if mid.is_empty() {
+                    continue;
+                }
+                ack(&mid);
+                let (sid, _) = set_agent_state(&node);
+                log(&format!(
+                    "+++ MISS cmd={cmd} name={:?} sandbox={sid:?}",
+                    node.get("name")
+                ));
+                process_tool(&node, cmd);
+                let rc = api(
+                    "/alice/office/tool_local/msg/complete",
+                    &json!({"msg_id": mid}),
+                    10,
+                );
+                log(&format!(
+                    "<<< msg/complete -> code={}",
+                    rc.get("code").unwrap_or(&json!(null))
+                ));
+            }
+        }
+    }
+}
+
+fn drain_out(ws: &mut wss::Ws) {
+    let mut items: Vec<Vec<u8>> = Vec::new();
+    if let Ok(mut g) = OUT.lock() {
+        items = g.drain(..).collect();
+    }
+    for it in items {
+        if ws.send_frame(2, &it).is_err() {
+            return;
+        }
+    }
+}
+
+fn ws_loop() -> ! {
+    loop {
+        let c = ctx();
+        let tab = wss::uuid4();
+        let path = format!(
+            "/ws/v2?device_platform=web&version_code=20800&access_key={akv}&fpid={FPID}&aid={AID_WS}\
+&device_id={devid}&xsack=0&xaack=0&xsqos=0&qos_sdk_version=2&web_did_conn=1&use-olympus-account=1\
+&conn_tag={tab},desktop_cli&language=zh&doubao_device_platform=desktop&os=linux&real_aid=1072024\
+&pkg_type=inhouse_version&pc_version=2.42.1&doubao_pc_version=2.42.1&region=CN&sys_region=CN\
+&samantha_web=1&web_platform=desktop&runtime=web&runtime_version=3.51.0&client_platform=pc_client\
+&chromium_version=147.0.7727.149&channel=&fp=verify_{devid}&web_tab_id={tab}",
+            devid = dev(),
+            akv = ak()
+        );
+        match wss::Ws::connect(HOST, &path, &c.ck, &c.ua) {
+            Ok(mut ws) => {
+                log(&format!("=== WS 已连接 tab={tab}"));
+                let mut last = std::time::Instant::now();
+                loop {
+                    drain_out(&mut ws);
+                    match ws.recv_frame() {
+                        Ok((op, data)) => {
+                            last = std::time::Instant::now();
+                            if op == 8 {
+                                log("=== peer close");
+                                break;
+                            }
+                            if op == 9 {
+                                let _ = ws.send_frame(10, &data);
+                                drain_out(&mut ws);
+                                continue;
+                            }
+                            if data.is_empty() {
+                                continue;
+                            }
+                            if op == 1 && data == b"hi" {
+                                continue;
+                            }
+                            let f = pbbp2::decode(&data);
+                            if f.service == SVC_DISPATCH {
+                                handle_dispatch(&f);
+                            } else if f.service == SVC_IM {
+                                log(&format!("=== IM method={} len={}", f.method, data.len()));
+                            }
+                        }
+                        Err(e) => {
+                            if e == "idle" {
+                                if last.elapsed() >= Duration::from_secs(15) {
+                                    if ws.send_frame(1, b"hi").is_err() {
+                                        log("!!! hi 发送失败");
+                                        break;
+                                    }
+                                    last = std::time::Instant::now();
+                                }
+                                drain_out(&mut ws);
+                                continue;
+                            }
+                            log(&format!("!!! ws recv: {e}"));
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) => log(&format!("!!! WS 连接失败: {e}")),
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    }
+}
+
+pub fn start() -> ! {
+    let c = ctx();
+    log(&format!(
+        ">>> devlink start ck={}B apiq={}B ua={}",
+        c.ck.len(),
+        c.apiq.len(),
+        c.ua
+    ));
+    std::fs::create_dir_all(&platform::paths().home.clone() + "/devlink").ok();
+    ensure_device();
+    let rd = report_device(dev());
+    log(&format!(
+        "<<< 启动 report_device -> {}",
+        rd.to_string().chars().take(180).collect::<String>()
+    ));
+    refresh_ak();
+    std::thread::spawn(fetch_miss_loop);
+    log(">>> fetch_miss 线程已启动");
+    std::thread::spawn(report_loop);
+    log(&format!(
+        ">>> report_loop 线程已启动（30s 周期，device_name={}）",
+        std::fs::read_to_string(&platform::paths().devname)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "doubao-cli".to_string())
+    ));
+    ws_loop()
+}
+
+
+/// CLI 模式：从 dev.txt 取 device_id（没有就用回退值），供 print_devices 使用
+fn dev_setup_for_cli() {
+    if DEV.get().is_some() {
+        return;
+    }
+    let mut s = String::new();
+    if let Ok(raw) = std::fs::read_to_string(platform::paths().dev) {
+        let t = raw.trim().to_string();
+        if t.len() >= 10 && t.len() <= 20 && t.chars().all(|c| c.is_ascii_digit()) {
+            s = t;
+        }
+    }
+    if s.is_empty() {
+        s = FALLBACK_DEV.to_string();
+    }
+    let _ = DEV.set(s);
+}
+
+fn fmt_devices(path: &str, v: &Value) -> String {
+    let arr = v
+        .pointer("/data/devices")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if arr.is_empty() {
+        return format!("{path}: no devices\n");
+    }
+    let mut out = String::new();
+    out.push_str(&format!("== {path}  ({})\n", arr.len()));
+    out.push_str("device_id\tname\tonline\tauth\tctrl\ttype\tclass\tcaps\tcmds\n");
+    let mut online = 0usize;
+    for d in &arr {
+        let s = |k: &str| -> String {
+            d.get(k)
+                .and_then(|x| x.as_str())
+                .map(|x| x.to_string())
+                .unwrap_or_default()
+        };
+        let b = |k: &str| -> String {
+            match d.get(k).and_then(|x| x.as_bool()) {
+                Some(true) => "Y".to_string(),
+                Some(false) => "n".to_string(),
+                None => "-".to_string(),
+            }
+        };
+        if d.get("is_online").and_then(|x| x.as_bool()).unwrap_or(false) {
+            online += 1;
+        }
+        let caps = d
+            .get("device_access_capabilities")
+            .map(|x| x.to_string())
+            .unwrap_or_default();
+        let cmds = d
+            .get("supported_req_cmds")
+            .map(|x| x.to_string())
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            s("device_id"),
+            s("device_name"),
+            b("is_online"),
+            b("authorized"),
+            b("enable_control"),
+            s("device_type"),
+            d.get("device_class").map(|x| x.to_string()).unwrap_or_default(),
+            caps,
+            cmds
+        ));
+    }
+    out.push_str(&format!("== total={} online={}\n", arr.len(), online));
+    out
+}
+
+/// rt-poc devices：GET 全部设备表并打印（不启动 WS，不常驻）
+pub fn print_devices(json_mode: bool) {
+    dev_setup_for_cli();
+    if !json_mode {
+        match std::fs::read_to_string(platform::paths().devlog) {
+            Ok(t) => {
+                println!("== local ledger {platform::paths().devlog}");
+                print!("{t}");
+                println!();
+            }
+            Err(_) => println!("== local ledger {platform::paths().devlog}: (empty)\n"),
+        }
+    }
+    let c = ctx();
+    let pq = apiq_with_dev(dev());
+    let mut done = false;
+    for path in [
+        "/alice/dispatch/all_devices_v2",
+        "/alice/dispatch/all_devices",
+    ] {
+        let url = format!("{path}?{pq}&include_self=true&aggregate_by_pc_uuid=false&device_classes=2");
+        match wss::https_get(API_HOST, &url, &c.ck, &c.ua, 25) {
+            Ok(txt) => {
+                let v: Value = match serde_json::from_str(txt.trim()) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        eprintln!(
+                            "[{path}] non-json: {}",
+                            txt.chars().take(200).collect::<String>()
+                        );
+                        continue;
+                    }
+                };
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                } else {
+                    print!("{}", fmt_devices(path, &v));
+                }
+                done = true;
+            }
+            Err(e) => eprintln!("[{path}] ERR {e}"),
+        }
+        if done {
+            break;
+        }
+    }
+    if !done {
+        eprintln!("!! 设备表获取失败（检查 /root/devlink/ck.txt 与 apiq.txt）");
+    }
+}

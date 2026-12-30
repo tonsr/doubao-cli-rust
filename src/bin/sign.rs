@@ -1,0 +1,1192 @@
+#![recursion_limit = "256"]
+//! P1 PoC：Rust 单进程 + 内嵌 QuickJS，闲置 60s 自动卸载 JSRuntime
+//! 只验证：路由形态 / 签名结果一致性 / 三段 RSS（空闲、签名中、卸载后）
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use rtpoc::{
+    asyncjob, bridge, devlink, pbbp2, platform, script, svc, wss, Job,
+};
+
+const SDK: &str = include_str!(concat!(env!("OUT_DIR"), "/bdms-sdk.js"));
+const ENTRY: &str = include_str!(concat!(env!("OUT_DIR"), "/entry.js"));
+const IDLE_SECS: u64 = 60;
+const LISTEN_DEFAULT: &str = "127.0.0.1:8399";
+
+#[derive(Default, Clone)]
+struct Stats {
+    loaded: bool,
+    init_ms: u128,
+    signs: u64,
+    rss_loaded: u64,
+}
+
+type Shared = Arc<Mutex<Stats>>;
+
+fn rss_kb() -> u64 {
+    platform::rss_kb()
+}
+
+fn trim() {
+    platform::trim()
+}
+
+extern "C" {
+    fn qs_new(
+        sdk: *const std::os::raw::c_char,
+        sdk_len: usize,
+        entry: *const std::os::raw::c_char,
+        entry_len: usize,
+        err: *mut *mut std::os::raw::c_char,
+    ) -> *mut std::os::raw::c_void;
+    fn qs_sign(
+        q: *mut std::os::raw::c_void,
+        input: *const std::os::raw::c_char,
+        input_len: usize,
+        err: *mut *mut std::os::raw::c_char,
+        out_ms: *mut std::os::raw::c_long,
+    ) -> *mut std::os::raw::c_char;
+    fn qs_free(q: *mut std::os::raw::c_void);
+    fn qs_free_str(s: *mut std::os::raw::c_char);
+}
+
+struct JsHandle(*mut std::os::raw::c_void);
+unsafe impl Send for JsHandle {}
+
+impl Drop for JsHandle {
+    fn drop(&mut self) {
+        // 只有走这里才会真正释放 QuickJS runtime；卸载/出错统一收口
+        if !self.0.is_null() {
+            unsafe { qs_free(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+fn take_err(p: *mut std::os::raw::c_char) -> String {
+    unsafe {
+        if p.is_null() {
+            return String::new();
+        }
+        let s = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+        qs_free_str(p);
+        s
+    }
+}
+
+fn spawn_js(state: Shared) -> Sender<Job> {
+    let (tx, rx) = mpsc::channel::<Job>();
+    std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn(move || {
+        let mut handle: Option<JsHandle> = None;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(IDLE_SECS)) {
+                Ok(job) => {
+                    if handle.is_none() {
+                        let t0 = Instant::now();
+                        let mut err: *mut std::os::raw::c_char = std::ptr::null_mut();
+                        let q = unsafe {
+                            qs_new(
+                                SDK.as_ptr() as *const _,
+                                SDK.len(),
+                                ENTRY.as_ptr() as *const _,
+                                ENTRY.len(),
+                                &mut err,
+                            )
+                        };
+                        if q.is_null() {
+                            let e = take_err(err);
+                            let _ = job.resp.send(Err(format!("init: {e}")));
+                            continue;
+                        }
+                        let ms = t0.elapsed().as_millis();
+                        handle = Some(JsHandle(q));
+                        let rss = rss_kb();
+                        let mut s = state.lock().unwrap();
+                        s.loaded = true;
+                        s.init_ms = ms;
+                        s.rss_loaded = rss;
+                        drop(s);
+                        eprintln!("[js] runtime 加载完成 {}ms rss={}KB", ms, rss);
+                    }
+
+                    let t0 = Instant::now();
+                    let mut err: *mut std::os::raw::c_char = std::ptr::null_mut();
+                    let mut out_ms: std::os::raw::c_long = 0;
+                    let res = unsafe {
+                        qs_sign(
+                            handle.as_ref().unwrap().0,
+                            job.req.as_ptr() as *const _,
+                            job.req.len(),
+                            &mut err,
+                            &mut out_ms,
+                        )
+                    };
+                    let ms = t0.elapsed().as_millis();
+                    if res.is_null() {
+                        let e = take_err(err);
+                        // 上下文已被引擎释放，句柄交给 Drop 收口（qs_free 幂等防重）
+                        drop(handle.take());
+                        let mut s = state.lock().unwrap();
+                        s.loaded = false;
+                        drop(s);
+                        trim();
+                        let _ = job.resp.send(Err(format!("sign: {e}")));
+                        continue;
+                    }
+                    let out = unsafe {
+                        let s = std::ffi::CStr::from_ptr(res).to_string_lossy().to_string();
+                        qs_free_str(res);
+                        s
+                    };
+                    state.lock().unwrap().signs += 1;
+                    let _ = job.resp.send(Ok((out, ms)));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if handle.take().is_some() {
+                        trim();
+                        let mut s = state.lock().unwrap();
+                        s.loaded = false;
+                        s.init_ms = 0;
+                        drop(s);
+                        eprintln!("[js] 闲置 {}s → runtime 已卸载, rss={}KB", IDLE_SECS, rss_kb());
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+    tx
+}
+
+/// 百分号解码（/img?u= 用）
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let h = (b[i + 1] as char).to_digit(16);
+            let l = (b[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (h, l) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        if b[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(b[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// 文件名用的小哈希（不引 crate）
+fn fnv1a(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn respond(stream: &mut TcpStream, code: &str, body: &Value) {
+    let payload = body.to_string();
+    let out = format!(
+        "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    let _ = stream.write_all(out.as_bytes());
+}
+
+fn write_chunk(s: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
+    if data.is_empty() {
+        return s.write_all(b"0\r\n\r\n");
+    }
+    let h = format!("{:x}\r\n", data.len());
+    s.write_all(h.as_bytes())?;
+    s.write_all(data)?;
+    s.write_all(b"\r\n")
+}
+
+/// 终端显示宽度：CJK/全角按 2 列，其余 1 列
+#[allow(dead_code)]
+fn disp_width(s: &str) -> usize {
+    s.chars().map(|c| if (c as u32) >= 0x2E80 { 2 } else { 1 }).sum()
+}
+
+/// 截到指定显示列数，超了给省略号。防止状态行换行——换行后 ESC[2K 只能擦掉最后一行。
+fn fit_cols(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut w = 0usize;
+    for c in s.chars() {
+        let cw = if (c as u32) >= 0x2E80 { 2 } else { 1 };
+        if w + cw > max {
+            out.push('…');
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    out
+}
+
+/// /chat 的流式增量
+enum ChatMsg {
+    Delta(String),
+    /// 非正文帧（思考/元数据）：只为保活 + 带一个状态标题
+    Tick(Option<String>),
+    /// 累计统计：(搜索次数, 思考段数)
+    Stat(u32, u32),
+    /// 累计出现的图片 URL（内容图，已过滤图标）
+    Img(Vec<String>),
+    End(Value),
+}
+
+fn inject_status_cached() -> (String, String) {
+    // 一次语音会来好几条 /inject/status，两次 adb dumpsys 每次 150-250ms，
+    // 缓存 2 秒足够（默认 IME 和前台不会在 2 秒内换）
+    static CACHE: Mutex<Option<(Instant, String, String)>> = Mutex::new(None);
+    if let Ok(g) = CACHE.lock() {
+        if let Some((t, ime, top)) = &*g {
+            if t.elapsed().as_millis() < 5000 {
+                return (ime.clone(), top.clone());
+            }
+        }
+    }
+    let ime = adb_sh("settings get secure default_input_method");
+    let win = adb_sh("dumpsys window");
+    let top: Vec<&str> = win
+        .lines()
+        .filter(|l| l.contains("mResumedActivity") || l.contains("mFocusedApp"))
+        .collect();
+    let top = top.join(" | ");
+    if let Ok(mut g) = CACHE.lock() {
+        *g = Some((Instant::now(), ime.clone(), top.clone()));
+    }
+    (ime, top)
+}
+
+/// TV 壳每 250ms 拉一次注入槽，顺手把「当前是否在会话页」带上来。
+/// 存 (epoch 秒, "chat"|"list")；10 秒没更新就当未知（TV 没在跑）。
+static TV_UI: Mutex<(i64, String)> = Mutex::new((0, String::new()));
+
+/// 每个会话最近一条发送的原始参数，专供 /resume 断流续拉（web 的 recovery_option 路线）。
+#[derive(Clone)]
+struct Recall {
+    mid: String,
+    bid: String,
+    create_ms: i64,
+    text: String,
+    uniq: String,
+    at: Instant,
+}
+static RECALL: Mutex<Vec<(String, Recall)>> = Mutex::new(Vec::new());
+
+fn tv_ui_set(v: &str) {
+    if let Ok(mut g) = TV_UI.lock() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        g.0 = now;
+        g.1 = v.to_string();
+    }
+}
+
+fn tv_chat() -> bool {
+    if let Ok(g) = TV_UI.lock() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        return now - g.0 < 10 && g.1 == "chat";
+    }
+    false
+}
+
+fn served_view_cached() -> String {
+    // 当前 IME 服务的 view 是谁：只有 EditText 才算「可编辑焦点」。
+    // 前台没有输入框时 mServedView 会是消息区 TextView 甚至 null —— 这时不该注入。
+    static C2: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+    if let Ok(g) = C2.lock() {
+        if let Some((t, v)) = &*g {
+            if t.elapsed().as_millis() < 2000 {
+                return v.clone();
+            }
+        }
+    }
+    let im = adb_sh("dumpsys input_method");
+    let mut view = String::new();
+    for l in im.lines() {
+        if let Some(p) = l.trim().strip_prefix("mServedView=") {
+            view = p.trim().to_string();
+        }
+    }
+    if let Ok(mut g) = C2.lock() {
+        *g = Some((Instant::now(), view.clone()));
+    }
+    view
+}
+
+/// 不走缓存地重读一次 mServedView（/inject 的重试窗口用）
+fn served_view_now() -> String {
+    let im = adb_sh("dumpsys input_method");
+    let mut view = String::new();
+    for l in im.lines() {
+        if let Some(p) = l.trim().strip_prefix("mServedView=") {
+            view = p.trim().to_string();
+        }
+    }
+    view
+}
+
+fn adb_sh(cmd: &str) -> String {
+    let out = std::process::Command::new("podman")
+        .args(["exec", "adb", "adb", "-s", "192.168.1.53:5555", "shell", cmd])
+        .output();
+    match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
+        Err(_) => String::new(),
+    }
+}
+
+fn pipe_base64(s: &str) -> String {
+    use std::io::Write;
+    let child = std::process::Command::new("base64")
+        .arg("-w0")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn();
+    match child {
+        Ok(mut c) => {
+            if let Some(si) = c.stdin.as_mut() {
+                let _ = si.write_all(s.as_bytes());
+            }
+            match c.wait_with_output() {
+                Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+                Err(_) => String::new(),
+            }
+        }
+        Err(_) => String::new(),
+    }
+}
+
+fn handle(
+    mut stream: TcpStream,
+    tx: Sender<Job>,
+    state: Shared,
+    hub: Arc<asyncjob::Hub>,
+    inj: Arc<Mutex<(u64, String)>>,
+) {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    // 读 header
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => return,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let mut lines = head.lines();
+    let req_line = lines.next().unwrap_or("").to_string();
+    let mut clen = 0usize;
+    let mut hdr_token = String::new();
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                clen = v.trim().parse().unwrap_or(0);
+            }
+            if k.eq_ignore_ascii_case("x-token") {
+                hdr_token = v.trim().to_string();
+            }
+        }
+    }
+    let mut body = buf[head_end..].to_vec();
+    while body.len() < clen {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => body.extend_from_slice(&tmp[..n]),
+            Err(_) => break,
+        }
+    }
+    let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let is_post = req_line.starts_with("POST");
+
+    // 可选鉴权：设了 RT_TOKEN 才校验，否则保持原来的裸奔行为（不影响老客户端）
+    let need = std::env::var("RT_TOKEN").unwrap_or_default();
+    if !need.is_empty()
+        && !path.starts_with("/health")
+        && !path.starts_with("/rss")
+    {
+        let qtok = path
+            .split_once('?')
+            .map(|x| x.1)
+            .unwrap_or("")
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("token="))
+            .unwrap_or("");
+        if hdr_token != need && qtok != need {
+            respond(
+                &mut stream,
+                "401 Unauthorized",
+                &json!({"ok": false, "err": "需要 X-Token（或 ?token=）"}),
+            );
+            return;
+        }
+    }
+
+    if path.starts_with("/health") || path.starts_with("/rss") {
+        let s = state.lock().unwrap().clone();
+        respond(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "ok": true,
+                "loaded": s.loaded,
+                "signs": s.signs,
+                "init_ms": s.init_ms,
+                "rss_kb": rss_kb(),
+                "rss_loaded_kb": s.rss_loaded,
+                "engine": "qjs",
+                "send": "curl",
+            }),
+        );
+        return;
+    }
+
+    // TV 端“往输入框里塞一句话但不发送”的通道：语音兜底(xiri-fake)推、TV 前台时拉
+    if is_post && path.starts_with("/tv/push") {
+        let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+        let t = v
+            .get("text")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if t.is_empty() {
+            respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": "text 为空"}));
+            return;
+        }
+        let seq = {
+            let mut g = inj.lock().unwrap();
+            g.0 += 1;
+            g.1 = t.clone();
+            g.0
+        };
+        eprintln!("[tv/push] seq={seq} chars={}", t.chars().count());
+        respond(&mut stream, "200 OK", &json!({"ok": true, "seq": seq}));
+        return;
+    }
+
+    // 哑输入法注入：commitText 到当前有焦点的输入框，绝不发送（由 RMCP/xiri 拦截后调）
+    if is_post && path.starts_with("/inject") {
+        let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+        let t = v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let clr = v.get("clear").and_then(|x| x.as_bool()).unwrap_or(false);
+        if t.is_empty() && !clr {
+            respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": "text 为空"}));
+            return;
+        }
+        let ime = adb_sh("settings get secure default_input_method");
+        if !ime.contains("com.zxtt.dumbime") {
+            eprintln!("[inject] skip, default ime = {}", ime.trim());
+            respond(
+                &mut stream,
+                "200 OK",
+                &json!({"ok": false, "handled": false, "via": "none",
+                        "reason": format!("默认输入法不是哑IME: {}", ime.trim())}),
+            );
+            return;
+        }
+        // 没有可编辑输入框就别注入（否则哑 IME 要么被拒、要么把字丢在消息区）
+        // 语音常常在“刚进会话、焦点还没落到输入框”的瞬间到达，所以最多重取 3 次，
+        // 共约 0.9s 的宽容窗口；真的没有输入框（桌面/影视页）才放弃。
+        let mut view = served_view_cached();
+        let mut tries = 0;
+        while !(view.contains("EditText") || view.contains("AutoCompleteTextView")) && tries < 3 {
+            // 让 TV 壳自己把焦点连接重建一次（clearFocus + requestFocus），
+            // 否则哑 IME 的 mServedView 可能一直停在旧窗口的 DecorView 上。
+            let top = adb_sh("dumpsys activity activities | grep ResumedActivity | head -1");
+            if top.contains("com.zxtt.tvdoubao") {
+                adb_sh("am broadcast -a com.zxtt.tvdoubao.REFOCUS >/dev/null 2>&1");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(320));
+            view = served_view_now();
+            tries += 1;
+        }
+        if !(view.contains("EditText") || view.contains("AutoCompleteTextView")) {
+            eprintln!("[inject] no-editable view={}", view);
+            respond(
+                &mut stream,
+                "200 OK",
+                &json!({"ok": false, "handled": false, "via": "none",
+                        "reason": format!("当前无可编辑输入框: {}", view)}),
+            );
+            return;
+        }
+        // 中文用 base64 过 adb shell，绕开编码问题
+        let b64 = if t.is_empty() { String::new() } else { pipe_base64(&t) };
+        if !t.is_empty() && b64.is_empty() {
+            respond(&mut stream, "500 Internal Server Error", &json!({"ok": false, "err": "base64 失败"}));
+            return;
+        }
+        let mut args: Vec<String> = vec![
+            "exec".into(), "adb".into(), "adb".into(),
+            "-s".into(), "192.168.1.53:5555".into(),
+            "shell".into(), "am".into(), "broadcast".into(),
+            "-a".into(), "com.zxtt.dumbime.INJECT".into(),
+            "-p".into(), "com.zxtt.dumbime".into(),
+            "--es".into(), "text_b64".into(), b64,
+        ];
+        if clr {
+            args.push("--ez".into());
+            args.push("clear".into());
+            args.push("true".into());
+        }
+        let out = std::process::Command::new("podman").args(&args).output();
+        let ok = out.as_ref().map(|o| o.status.success()).unwrap_or(false);
+        let note = match out {
+            Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+            Err(e) => e.to_string(),
+        };
+        eprintln!("[inject] len={} clear={} ok={} {}", t.chars().count(), clr, ok, note);
+        respond(
+            &mut stream,
+            "200 OK",
+            &json!({"ok": ok, "handled": ok, "via": "ime", "len": t.chars().count()}),
+        );
+        return;
+    }
+    // 图片代理：TV 只拉内网地址，签名 URL 由宿主去取；落盘缓存，避免每次重下
+    if path.starts_with("/img") {
+        let qs = path.split_once('?').map(|x| x.1).unwrap_or("");
+        let raw = qs
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("u="))
+            .unwrap_or("");
+        let u = pct_decode(raw);
+        if !svc::img_url_ok(&u) {
+            respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": "url 不接受"}));
+            return;
+        }
+        let dir = "/media/storage/rt-poc/imgcache";
+        let _ = std::fs::create_dir_all(dir);
+        let png = u.to_ascii_lowercase().contains(".png");
+        let fp = format!("{}/{}.{}", dir, fnv1a(&u), if png { "png" } else { "jpg" });
+        let mut bytes: Option<Vec<u8>> = None;
+        if let Ok(md) = std::fs::metadata(&fp) {
+            if md.len() > 512 {
+                bytes = std::fs::read(&fp).ok();
+            }
+        }
+        if bytes.is_none() {
+            let tmp = format!("{}.part", fp);
+            let ok = std::process::Command::new("curl")
+                .args(["-sS", "-m", "15", "-L", "-A", "Mozilla/5.0", "-o", &tmp, &u])
+                .status()
+                .map(|x| x.success())
+                .unwrap_or(false);
+            if ok {
+                if let Ok(md) = std::fs::metadata(&tmp) {
+                    if md.len() > 512 {
+                        let _ = std::fs::rename(&tmp, &fp);
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&tmp);
+            bytes = std::fs::read(&fp).ok();
+        }
+        match bytes {
+            Some(b) => {
+                eprintln!("[img] {} bytes {}", b.len(), &u[..u.len().min(60)]);
+                let ct = if png { "image/png" } else { "image/jpeg" };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: max-age=604800\r\nConnection: close\r\n\r\n",
+                    ct,
+                    b.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&b);
+            }
+            None => respond(&mut stream, "404 Not Found", &json!({"ok": false, "err": "拉取失败"})),
+        }
+        return;
+    }
+
+    if path.starts_with("/inject/status") {
+        let (ime, top) = inject_status_cached();
+        respond(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "ok": true,
+                "ime": ime.trim(),
+                "dumb": ime.contains("com.zxtt.dumbime"),
+                "top": top,
+                "tv_chat": tv_chat(),
+                "view": served_view_cached(),
+            }),
+        );
+        return;
+    }
+    if path.starts_with("/tv/pull") {
+        let qs: &str = path.split_once('?').map(|x| x.1).unwrap_or("");
+        let since: u64 = qs
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("since="))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let (seq, text) = {
+            let g = inj.lock().unwrap();
+            (g.0, g.1.clone())
+        };
+        if let Some(ui) = qs.split('&').find_map(|kv| kv.strip_prefix("ui=")) {
+            tv_ui_set(ui);
+        }
+        let fresh = seq > since;
+        respond(
+            &mut stream,
+            "200 OK",
+            &json!({"ok": true, "seq": seq, "text": if fresh { text } else { String::new() }}),
+        );
+        return;
+    }
+
+    if path.starts_with("/sessions") {
+        let t = std::time::Instant::now();
+        let qs = path.split_once('?').map(|x| x.1).unwrap_or("");
+        let mut cursor = String::new();
+        let mut limit = 20usize;
+        let mut raw = false;
+        for kv in qs.split('&') {
+            if let Some((k, v)) = kv.split_once('=') {
+                if k == "raw" {
+                    raw = v == "1";
+                } else if k == "cursor" {
+                    cursor = v.to_string();
+                } else if k == "limit" {
+                    limit = v.parse().unwrap_or(20);
+                }
+            }
+        }
+        let mut v = svc::sessions(Some(cursor.as_str()), 20, limit, raw);
+        if let Some(o) = v.as_object_mut() {
+            o.insert("ms".into(), json!(t.elapsed().as_millis() as u64));
+        }
+        let code = if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+            "200 OK"
+        } else {
+            "502 Bad Gateway"
+        };
+        respond(&mut stream, code, &v);
+        return;
+    }
+
+    if path.starts_with("/history") {
+        let t = std::time::Instant::now();
+        let qs = path.split_once('?').map(|x| x.1).unwrap_or("");
+        let mut conv = String::new();
+        let mut anchor = "9007199254740991".to_string();
+        let mut direction: i64 = 1;
+        let mut limit: usize = 20;
+        let mut raw = false;
+        let mut tmo: u64 = 25;
+        for kv in qs.split('&') {
+            if kv.is_empty() {
+                continue;
+            }
+            let (k, v) = match kv.split_once('=') {
+                Some(x) => x,
+                None => continue,
+            };
+            match k {
+                "conversation_id" => conv = v.to_string(),
+                "anchor_index" | "cursor" => {
+                    if !v.is_empty() {
+                        anchor = v.to_string();
+                    }
+                }
+                "direction" => direction = v.parse().unwrap_or(1),
+                "limit" => limit = v.parse().unwrap_or(20),
+                "raw" => raw = v == "1" || v == "true",
+                "timeout" => tmo = v.parse().unwrap_or(25),
+                _ => {}
+            }
+        }
+        if conv.chars().filter(|c| c.is_ascii_digit()).count() < 10 {
+            respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": "need conversation_id"}));
+            return;
+        }
+        let mut v = svc::history(&conv, &anchor, direction, limit, tmo, raw);
+        if let Some(o) = v.as_object_mut() {
+            o.insert("ms".into(), json!(t.elapsed().as_millis() as u64));
+        }
+        let code = if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+            "200 OK"
+        } else {
+            "502 Bad Gateway"
+        };
+        respond(&mut stream, code, &v);
+        return;
+    }
+
+    if path.starts_with("/jobs") {
+        let tag = path.trim_start_matches("/jobs").trim_start_matches('/').trim().to_string();
+        if tag.is_empty() {
+            respond(&mut stream, "200 OK", &json!({"ok": true, "jobs": hub.list(20)}));
+        } else {
+            match hub.get(&tag) {
+                Some(v) => respond(&mut stream, "200 OK", &v),
+                None => respond(&mut stream, "404 Not Found", &json!({"ok": false, "err": "unknown tag"})),
+            }
+        }
+        return;
+    }
+
+    if is_post && (path.starts_with("/chat") || path.starts_with("/resume")) {
+        let req: Value = match serde_json::from_slice::<Value>(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": format!("bad json: {e}")}));
+                return;
+            }
+        };
+        let is_resume = path.starts_with("/resume");
+        let text = req.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let conv = req.get("conversation_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let tmo = req.get("timeout").and_then(|x| x.as_u64()).unwrap_or(260);
+        let idle = req.get("idle").and_then(|x| x.as_u64()).unwrap_or(180).max(5);
+        // 思考阶段一个字都不吐,光靠 45s 空闲判断会把长思考直接掐断。
+        // progress=true 时:收到任意帧就保活,并且每 3s 在终端原地刷一行「状态 · 秒数」。
+        let progress = req.get("progress").and_then(|x| x.as_bool()).unwrap_or(false);
+        // /resume: web 同款续流——用原 messages + recovery_option 重发同一 completion,
+        // 上游不重新生成,而是把这条回答从头重放;所以断线后拿全文,只要一条记录。
+        let (b, _mid) = if is_resume {
+            let rec = {
+                RECALL.lock().unwrap().iter().rev().find(|(k, _)| k == &conv).map(|(_, r)| r.clone())
+            };
+            match rec {
+                Some(r) => {
+                    eprintln!("[resume] conv={} mid={} create_ms={}", conv, r.mid, r.create_ms);
+                    (svc::body_recall(&conv, &r.text, &r.mid, &r.bid, r.create_ms, &r.uniq), r.mid)
+                }
+                None => {
+                    respond(&mut stream, "404 Not Found", &json!({"ok": false, "err": "no recall record for this conversation"}));
+                    return;
+                }
+            }
+        } else {
+            if text.is_empty() {
+                respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": "missing text"}));
+                return;
+            }
+            let (b0, m0) = svc::body_of(&conv, &text);
+            if let Ok(v0) = serde_json::from_str::<Value>(&b0) {
+                let bid = v0["messages"][0]["content_block"][0]["block_id"].as_str().unwrap_or("").to_string();
+                let cms = v0["option"]["create_time_ms"].as_i64().unwrap_or(0);
+                let uniq = v0["option"]["unique_key"].as_str().unwrap_or("").to_string();
+                let mut g = RECALL.lock().unwrap();
+                // 只留最近 2 小时内的记录,免得常驻内存无限长;同会话只留最新一条
+                g.retain(|(k, r)| k != &conv && r.at.elapsed() < Duration::from_secs(7200));
+                g.push((conv.clone(), Recall { mid: m0.clone(), bid, create_ms: cms, text: text.clone(), uniq, at: Instant::now() }));
+            }
+            (b0, m0)
+        };
+        let url = svc::completion_url(&svc::uuid4());
+        let cookie = match svc::cookie_header() {
+            Ok(c) => c,
+            Err(e) => {
+                respond(&mut stream, "500 Internal Server Error", &json!({"ok": false, "stage": "cookie", "err": e}));
+                return;
+            }
+        };
+        let (rtx, rrx) = mpsc::channel();
+        if tx.send(Job { req: svc::sign_payload(&url, &b, &cookie), resp: rtx }).is_err() {
+            respond(&mut stream, "500 Internal Server Error", &json!({"ok": false, "err": "js thread gone"}));
+            return;
+        }
+        let signed = match rrx.recv_timeout(Duration::from_secs(180)) {
+            Ok(Ok((out, ms))) => {
+                let parsed: Value = serde_json::from_str(&out).unwrap_or(json!({}));
+                match parsed.get("url").and_then(|x| x.as_str()) {
+                    Some(u) if u.contains("a_bogus=") => (u.to_string(), ms),
+                    _ => {
+                        respond(&mut stream, "500 Internal Server Error", &json!({"ok": false, "stage": "sign", "err": "no a_bogus"}));
+                        return;
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                respond(&mut stream, "500 Internal Server Error", &json!({"ok": false, "stage": "sign", "err": e}));
+                return;
+            }
+            Err(_) => {
+                respond(&mut stream, "504 Gateway Timeout", &json!({"ok": false, "stage": "sign", "err": "timeout"}));
+                return;
+            }
+        };
+        let (surl, sign_ms) = signed;
+        let _ = stream.set_nodelay(true);
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\
+Cache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+        if stream.write_all(head.as_bytes()).is_err() {
+            return;
+        }
+        let (dtx, drx) = mpsc::channel::<ChatMsg>();
+        let dump_path = std::env::var("RT_CHAT_DUMP").ok().filter(|p| !p.is_empty());
+        std::thread::spawn(move || {
+            let mut think_ids = std::collections::HashSet::new();
+            let mut search_ids = std::collections::HashSet::new();
+            let mut last_stat = (u32::MAX, u32::MAX);
+            let mut seen_imgs: Vec<String> = Vec::new();
+            let mut last_img_n = 0usize;
+            let mut sink = |ev: &str, data: &str| {
+                if let Some(p) = &dump_path {
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                        let _ = writeln!(f, "{{\"ev\":\"{ev}\",\"data\":{data}}}");
+                    }
+                }
+                let st = svc::mark_blocks(data, &mut think_ids, &mut search_ids);
+                if st != last_stat {
+                    last_stat = st;
+                    let _ = dtx.send(ChatMsg::Stat(st.0, st.1));
+                }
+                // 图片：一帧可能带好几张，累计到 6 张就停（盒子内存有限）
+                for u in svc::images_in(data) {
+                    if seen_imgs.len() >= 6 {
+                        break;
+                    }
+                    if !seen_imgs.contains(&u) {
+                        seen_imgs.push(u);
+                    }
+                }
+                if seen_imgs.len() != last_img_n {
+                    last_img_n = seen_imgs.len();
+                    let _ = dtx.send(ChatMsg::Img(seen_imgs.clone()));
+                }
+                match svc::delta_of(ev, data) {
+                    Some(d) => {
+                        let _ = dtx.send(ChatMsg::Delta(d));
+                    }
+                    None => {
+                        let _ = dtx.send(ChatMsg::Tick(svc::thinking_of(data)));
+                    }
+                }
+            };
+            let res = svc::send_sse_sink(&surl, &b, tmo, &mut sink);
+            let _ = dtx.send(ChatMsg::End(res));
+        });
+        let mut total = String::new();
+        let t_chat = Instant::now();
+        // 调试用：RT_CHAT_CUT_SECS=N 让 /chat 在 N 秒后主动断开，模拟断流验证客户端接回
+        let cut_secs = std::env::var("RT_CHAT_CUT_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let mut last_any = Instant::now();
+        let mut last_status = Instant::now();
+        let mut label = String::new();
+        let mut task_seq = 0u32;
+        let mut status_shown = false;
+        let mut first_status = true;
+        loop {
+            if !is_resume && cut_secs > 0 && t_chat.elapsed().as_secs() >= cut_secs {
+                eprintln!("[chat] RT_CHAT_CUT_SECS={} 触发模拟断流，chars={}", cut_secs, total.chars().count());
+                // 告诉客户端「这是被断的，不是正常结束」，客户端据此走 /resume 接回
+                let _ = write_chunk(&mut stream, format!("\u{1e}{}\n", json!({"cut": 1})).as_bytes());
+                break;
+            }
+            match drx.recv_timeout(Duration::from_secs(2)) {
+                Ok(ChatMsg::Delta(s)) => {
+                    last_any = Instant::now();
+                    if status_shown {
+                        // 清掉「思考 12s」那行,正文从行首接着写
+                        if write_chunk(&mut stream, b"\r\x1b[2K").is_err() {
+                            break;
+                        }
+                        status_shown = false;
+                    }
+                    total.push_str(&s);
+                    if write_chunk(&mut stream, s.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+                Ok(ChatMsg::Tick(t)) => {
+                    last_any = Instant::now();
+                    if let Some(x) = t {
+                        if !x.is_empty() && x != label {
+                            label = x;
+                            // 把「当前任务名」作为结构化行吐给客户端：\x1e{"task":"..","step":N}\n
+                            task_seq += 1;
+                            let meta = json!({"task": label, "step": task_seq}).to_string();
+                            let _ = write_chunk(&mut stream, format!("\u{1e}{}\n", meta).as_bytes());
+                        }
+                    }
+                    // 上游思考帧很密(几十毫秒一帧),recv 永不超时 -> 原来只在 Err 分支画状态行导致整段不刷
+                    // 改成收到 Tick 也按节奏画：首次 1s 内给反馈,之后每 3s 刷新
+                    let gap = if first_status { 1 } else { 3 };
+                    if progress && total.is_empty() && last_status.elapsed() >= Duration::from_secs(gap) {
+                        let lb = fit_cols(if label.is_empty() { "等候回复" } else { label.as_str() }, 14);
+                        let st = format!("\r\x1b[2K[{} · {}s]", lb, t_chat.elapsed().as_secs());
+                        if write_chunk(&mut stream, st.as_bytes()).is_err() {
+                            break;
+                        }
+                        last_status = Instant::now();
+                        status_shown = true;
+                        first_status = false;
+                    }
+                }
+                Ok(ChatMsg::Img(list)) => {
+                    last_any = Instant::now();
+                    // 图片行：\x1e{"img":["url",...]}\n
+                    let meta = json!({ "img": list }).to_string();
+                    if write_chunk(&mut stream, format!("\u{1e}{}\n", meta).as_bytes()).is_err() {
+                        break;
+                    }
+                }
+                Ok(ChatMsg::Stat(se, th)) => {
+                    last_any = Instant::now();
+                    // 统计行：\x1e{"think":N,"search":M}\n（字数由客户端自己按收到文本算）
+                    let meta = json!({"think": th, "search": se}).to_string();
+                    if write_chunk(&mut stream, format!("\u{1e}{}\n", meta).as_bytes()).is_err() {
+                        break;
+                    }
+                }
+                Ok(ChatMsg::End(v)) => {
+                    if status_shown {
+                        let _ = write_chunk(&mut stream, b"\r\x1b[2K");
+                    }
+                    let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let note = if ok {
+                        "\n".to_string()
+                    } else {
+                        format!(
+                            "\n[rt-poc] 上游出错: {} {}\n",
+                            v.get("err").and_then(|x| x.as_str()).unwrap_or(""),
+                            v.get("error_code").map(|x| x.to_string()).unwrap_or_default()
+                        )
+                    };
+                    let _ = write_chunk(&mut stream, note.as_bytes());
+                    eprintln!(
+                        "[chat] conv={} sign={}ms chunks={} bad_frames={} chars={} total={}ms",
+                        conv,
+                        sign_ms,
+                        v.get("chunks").map(|x| x.to_string()).unwrap_or_default(),
+                        v.get("bad_frames").map(|x| x.to_string()).unwrap_or_default(),
+                        total.chars().count(),
+                        v.get("total_ms").map(|x| x.to_string()).unwrap_or_default()
+                    );
+                    break;
+                }
+                Err(_) => {
+                    if last_any.elapsed() >= Duration::from_secs(idle) {
+                        let msg = format!("\n[rt-poc] 空闲 {}s 无任何帧,已断开\n", idle);
+                        let _ = write_chunk(&mut stream, msg.as_bytes());
+                        break;
+                    }
+                    let gap = if first_status { 1 } else { 3 };
+                    if progress && last_status.elapsed() >= Duration::from_secs(gap) {
+                        // 先擦整行再画：状态长度变了也不会留尾巴；标签限宽 14 列,保证不换行
+                        let lb = fit_cols(if label.is_empty() { "等候回复" } else { label.as_str() }, 14);
+                        let st = format!("\r\x1b[2K[{} · {}s]", lb, t_chat.elapsed().as_secs());
+                        if write_chunk(&mut stream, st.as_bytes()).is_err() {
+                            break;
+                        }
+                        last_status = Instant::now();
+                        status_shown = true;
+                        first_status = false;
+                    }
+                }
+            }
+        }
+        if total.is_empty() {
+            eprintln!("[chat] conv={} 无正文就结束（客户端断开或上游无输出）", conv);
+        }
+        let _ = write_chunk(&mut stream, b"");
+        return;
+    }
+
+    if is_post && path.starts_with("/send") {
+        let t0 = std::time::Instant::now();
+        let req: Value = match serde_json::from_slice::<Value>(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": format!("bad json: {e}")}));
+                return;
+            }
+        };
+        if req.get("async").and_then(|x| x.as_bool()).unwrap_or(false) {
+            let (code, v) = hub.submit(&req, &tx);
+            let line = match code {
+                202 => "202 Accepted",
+                400 => "400 Bad Request",
+                429 => "429 Too Many Requests",
+                404 => "404 Not Found",
+                _ => "200 OK",
+            };
+            respond(&mut stream, line, &v);
+            return;
+        }
+        let text = req.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        if text.is_empty() {
+            respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": "missing text"}));
+            return;
+        }
+        let conv = req.get("conversation_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let tmo = req.get("timeout").and_then(|x| x.as_u64()).unwrap_or(150);
+        let (b, _mid) = svc::body_of(&conv, &text);
+        let url = svc::completion_url(&svc::uuid4());
+        let cookie = match svc::cookie_header() {
+            Ok(c) => c,
+            Err(e) => {
+                respond(&mut stream, "500 Internal Server Error", &json!({"ok": false, "stage": "cookie", "err": e}));
+                return;
+            }
+        };
+        let (rtx, rrx) = mpsc::channel();
+        if tx.send(Job { req: svc::sign_payload(&url, &b, &cookie), resp: rtx }).is_err() {
+            respond(&mut stream, "500 Internal Server Error", &json!({"ok": false, "err": "js thread gone"}));
+            return;
+        }
+        let signed = match rrx.recv_timeout(Duration::from_secs(180)) {
+            Ok(Ok((out, ms))) => {
+                let parsed: Value = serde_json::from_str(&out).unwrap_or(json!({}));
+                match parsed.get("url").and_then(|x| x.as_str()) {
+                    Some(u) if u.contains("a_bogus=") => (u.to_string(), ms),
+                    _ => {
+                        respond(&mut stream, "500 Internal Server Error", &json!({"ok": false, "stage": "sign", "err": "no a_bogus", "raw": out.chars().take(200).collect::<String>()}));
+                        return;
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                respond(&mut stream, "500 Internal Server Error", &json!({"ok": false, "stage": "sign", "err": e}));
+                return;
+            }
+            Err(_) => {
+                respond(&mut stream, "504 Gateway Timeout", &json!({"ok": false, "stage": "sign", "err": "timeout"}));
+                return;
+            }
+        };
+        let (surl, sign_ms) = signed;
+        let mut res = svc::send_sse(&surl, &b, tmo);
+        if let Some(o) = res.as_object_mut() {
+            o.insert("sign_ms".into(), json!(sign_ms));
+            o.insert("total_ms".into(), json!(t0.elapsed().as_millis() as u64));
+        }
+        respond(&mut stream, "200 OK", &res);
+        return;
+    }
+
+    if is_post && path.starts_with("/sign") {
+        let req: Value = match serde_json::from_slice::<Value>(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": format!("bad json: {e}")}));
+                return;
+            }
+        };
+        // 两种口径: 直传 {url,body,cookie}(老 POC 口) 或 {text,conversation_id}(lp-svc 口)
+        let (signed_req, echo) = if let Some(text) = req.get("text").and_then(|x| x.as_str()).map(|s| s.trim().to_string()) {
+            if text.is_empty() {
+                respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": "missing text"}));
+                return;
+            }
+            let conv = req.get("conversation_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let (b, _mid) = svc::body_of(&conv, &text);
+            let url = svc::completion_url(&svc::uuid4());
+            let cookie = match svc::cookie_header() {
+                Ok(c) => c,
+                Err(e) => {
+                    respond(&mut stream, "500 Internal Server Error", &json!({"ok": false, "stage": "cookie", "err": e}));
+                    return;
+                }
+            };
+            (svc::sign_payload(&url, &b, &cookie), Some((url, b, conv)))
+        } else {
+            if req.get("url").is_none() {
+                respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": "missing url/body/cookie"}));
+                return;
+            }
+            let mut v = req.clone();
+            if v.get("cookie").is_none() {
+                v["cookie"] = json!("");
+            }
+            if v.get("body").is_none() {
+                v["body"] = json!("");
+            }
+            (v.to_string(), None)
+        };
+        let (rtx, rrx) = mpsc::channel();
+        if tx.send(Job { req: signed_req, resp: rtx }).is_err() {
+            respond(&mut stream, "500 Internal Server Error", &json!({"ok": false, "err": "js thread gone"}));
+            return;
+        }
+        match rrx.recv_timeout(Duration::from_secs(60)) {
+            Ok(Ok((out, ms))) => {
+                let mut parsed: Value = serde_json::from_str(&out).unwrap_or(json!({}));
+                if let Some(o) = parsed.as_object_mut() {
+                    o.insert("sign_ms".into(), json!(ms));
+                    o.insert("rss_kb".into(), json!(rss_kb()));
+                    if let Some((url0, b, conv)) = echo {
+                        o.insert("body".into(), json!(b));
+                        o.insert("user_agent".into(), json!(svc::UA));
+                        o.insert("conversation_id".into(), json!(conv));
+                        let _ = url0;
+                    }
+                }
+                respond(&mut stream, "200 OK", &parsed);
+            }
+            Ok(Err(e)) => respond(&mut stream, "500 Internal Server Error", &json!({"ok": false, "err": e})),
+            Err(_) => respond(&mut stream, "504 Gateway Timeout", &json!({"ok": false, "err": "timeout"})),
+        }
+        return;
+    }
+
+    respond(&mut stream, "404 Not Found", &json!({"ok": false, "err": "not found"}));
+}
+
+fn main() {
+    if std::env::var("RT_DEVLINK").map(|v| v == "1" || v == "true").unwrap_or(false) {
+        devlink::start();
+    }
+    let state: Shared = Arc::new(Mutex::new(Stats::default()));
+    let tx = spawn_js(state.clone());
+    let hub = asyncjob::Hub::new();
+    let inj: Arc<Mutex<(u64, String)>> = Arc::new(Mutex::new((0, String::new())));
+    if std::env::var("RT_TTS").map(|v| v == "1" || v == "true").unwrap_or(false) {
+        script::start();
+    }
+    if std::env::var("RT_BRIDGE").map(|v| v == "1" || v == "true").unwrap_or(false) {
+        bridge::start();
+    }
+    let listen = std::env::var("RT_LISTEN").unwrap_or_else(|_| LISTEN_DEFAULT.to_string());
+    let listener = TcpListener::bind(&listen).expect("bind");
+    eprintln!("[rt-poc] listening {listen} rss={}KB", rss_kb());
+    for conn in listener.incoming() {
+        match conn {
+            Ok(stream) => {
+                let (tx, state, hub, inj2) =
+                    (tx.clone(), state.clone(), hub.clone(), inj.clone());
+                std::thread::spawn(move || handle(stream, tx, state, hub, inj2));
+            }
+            Err(e) => eprintln!("[rt-poc] accept: {e}"),
+        }
+    }
+}
