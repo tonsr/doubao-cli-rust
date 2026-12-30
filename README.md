@@ -1,8 +1,15 @@
-# rt-poc — 豆包设备执行器（Rust 复刻）
+# rt-poc — 豆包设备执行器 + 本地 HTTP API（Rust 复刻，二合一）
 
-把一个「豆包客户端设备」的身份、长连接和本地命令执行能力，复刻成一个**几 MB 的常驻单进程**。
-它不是豆包 CLI 的封装，而是自己实现设备侧协议：设备上报 → 拿 `ws_access_key` → 建 frontier WebSocket →
-接 `6001/6002/6003/6004/6005` 命令 → 本地执行 → 回传结果。
+把一个「豆包客户端设备」的身份、长连接、本地工具执行能力，以及**一个本地 HTTP API（签名 / 发消息 / 会话 / TV 输入框）**，
+合进**同一个几 MB 的常驻单进程**。它不是豆包 CLI 的封装，而是自己实现设备侧协议：设备上报 → 拿 `ws_access_key` →
+建 frontier WebSocket → 接 `6001/6002/6003/6004/6005` 命令 → 本地执行 → 回传结果。
+
+一个进程同时干两件事，由启动参数决定开哪些：
+
+| 角色 | 干什么 | 开关 |
+|---|---|---|
+| 设备保活（devlink） | WS 长连、30s 心跳上报、接客户端下发的工具调用并在本机执行 | `RT_DEVLINK=1` |
+| 本地 HTTP API | `127.0.0.1:8399` 上的签名、`/send` 发消息、`/sessions`、`/history`、`/jobs`、`/tv/*` | `RT_API`（默认开）、`RT_LISTEN`、文件开关 `api.on` |
 
 > 这份 README 写给「接手的人或 AI」看：读完这一篇就能把设备跑上线、能改、能排障。
 > 协议细节在 [`docs/protocol.md`](docs/protocol.md)，设备身份怎么搞在 [`docs/device-id.md`](docs/device-id.md)。
@@ -29,15 +36,29 @@
 ## 快速开始
 
 ```bash
+# 0) 不想自己编就从 Release 下载（见「一个进程，两种 bin target」里的下载表）
+#    rt-poc-sign-linux-aarch64 / rt-poc-sign-linux-armv7 / rt-poc-sign-linux-x86_64
+
 # 1) 准备凭证目录（从一台已经用官方 CLI 登录过的机器上取，见 docs/device-id.md）
 mkdir -p ~/devlink
 ls ~/devlink    # 需要有 dev.txt / ck.txt / apiq.txt / ua.txt（ak.txt 会自动生成）
 
-# 2) 编译（默认构建只有设备执行器，不含内嵌 QuickJS）
-cargo build --release --bin rt-poc
+# 2) 编译二合一版（devlink + HTTP API，需 C 工具链编内嵌 QuickJS）
+cargo build --release --features sign --bin rt-poc-sign
 
-# 3) 跑起来
-RT_HOME=$HOME RT_DEVLINK=1 ./target/release/rt-poc
+# 3) 跑起来：三种模式任选
+RT_HOME=$HOME RT_DEVLINK=1 RT_LISTEN=127.0.0.1:8399 ./target/release/rt-poc-sign   # 双开（推荐）
+RT_HOME=$HOME RT_DEVLINK=1 RT_API=0                 ./target/release/rt-poc-sign   # 只保活，不占端口
+RT_HOME=$HOME RT_DEVLINK=0 RT_LISTEN=127.0.0.1:8399 ./target/release/rt-poc-sign   # 只提供 API，不连 WS
+```
+
+三个模式的区别：`RT_DEVLINK=1` 决定有没有 WS 长连（设备是否在线）；`RT_API=0`（或 `RT_LISTEN=off`）决定
+进程是否 bind 端口、起 HTTP 线程。两个都可以被**运行时文件开关**再收一层，不用重启进程：
+
+```bash
+rt-poc-sign api off     # 立刻让 HTTP 除 /health 外全回 503
+rt-poc-sign exec off    # 立刻停止执行客户端下发的命令/工具（保活照常）
+rt-poc-sign status      # 看 device_id / api / exec / pid / listen
 ```
 
 看到这些就说明成了：
@@ -64,7 +85,10 @@ RT_HOME=$HOME RT_DEVLINK=1 ./target/release/rt-poc
 | `RT_SHELL` | `cmd` | Windows 下执行命令用的 shell，可设 `pwsh` |
 | `RT_DOMAINS` | `<RT_HOME>/domains` | 签名服务的 JS 脚本目录 |
 | `RT_COOKIE_FILE` | `<RT_HOME>/doubao-svc/cookies.json` | svc 模块的 cookie 文件 |
-| `RT_LISTEN` | `127.0.0.1:8399` | 签名服务监听地址（`rt-poc-sign`） |
+| `RT_LISTEN` | `127.0.0.1:8399` | HTTP API 监听地址；设 `off`/`none`/`0` 表示完全不监听（等同 `RT_API=0`） |
+| `RT_API` | 开 | `0`/`off`/`false` 时只跑设备保活，不起 HTTP 线程、不占端口 |
+| `RT_TOKEN` | – | 设了就要带 `X-Token: <值>` 或 `?token=<值>`，`/health`、`/rss` 例外 |
+| `RT_IMGCACHE` | `<RT_HOME>/imgcache` | `/img` 图片代理的落盘缓存目录 |
 | `RT_CA_FILE` | – | 额外根证书 PEM（`:` 分隔多个）。企业出网网关做 TLS 中间人时必须设，见排障表 |
 | `RT_DEBUG` | – | `1` 时打印证书加载等调试信息 |
 | `RT_TTS` / `RT_BRIDGE` | – | 签名服务附带的 TTS / 本地 bridge 开关 |
@@ -97,15 +121,94 @@ rt-poc --remove-device <名字|device_id>  # 同上，长参数写法
 - 不能移除自己（服务端回 `710010202 current computer cannot be removed`），所以发起方必须是另一台设备；
 - 带 `pc_uuid` 时它必须与目标设备自己的 `pc_uuid` 一致，否则 `710010202`，本工具不传这个字段。
 
-## 两种二进制
+## HTTP API（默认 `127.0.0.1:8399`）
 
-| 二进制 | 平台 | 作用 |
+只绑回环，不进局域网。除 `/health`、`/rss` 外，全部受两级开关控制：文件开关 `<RT_HOME>/devlink/api.on`
+（`rt-poc-sign api on` 打开，默认关 → 一律 `503`）和可选 `RT_TOKEN` 鉴权。
+
+### 状态 / 诊断
+
+| 方法 | 路径 | 返回 |
 |---|---|---|
-| `rt-poc` | **全平台** | 设备执行器（本文档主角） |
-| `rt-poc-sign` | Unix（需 `--features sign`，要 C 工具链） | 内嵌 QuickJS 的签名服务 / TTS / bridge，跑 `127.0.0.1:8399` |
+| GET | `/health` | `{ok, loaded, signs, init_ms, rss_kb, rss_loaded_kb, engine:"qjs", send:"curl"}` |
+| GET | `/rss` | 同上（内存快照，不看 api.on 也能查） |
+
+### 签名 / 发消息
+
+| 方法 | 路径 | 请求体 | 说明 |
+|---|---|---|---|
+| POST | `/sign` | `{url, body?}` | 用内嵌 QuickJS 给 URL 补 `a_bogus` 等签名参数，返回签名后的 url 与耗时 |
+| POST | `/send` | `{text, conversation_id?, timeout?=150, async?}` | 签名 + 直连 `/chat/completion` 发一句话。同步回 SSE 结果（含 `sign_ms`/`total_ms`）；`async=true` 立刻回 `202` + tag，用 `/jobs/<tag>` 取结果；空 `conversation_id` 会自动建会话并回填 |
+| POST | `/chat` | `{text, conversation_id?, timeout?, idle?, progress?}` | 长等待式对话（`progress=true` 时每 3s 刷状态），给本机应用/脚本用 |
+| POST | `/resume` | 同 `/chat` | 续聊同一会话（走 resume 记录） |
+
+```bash
+# 发一句话，空 conversation_id 也行
+curl -s -X POST 127.0.0.1:8399/send -H 'content-type: application/json' \
+  -d '{"text":"你好","timeout":120}' | head -c 400
+```
+
+### 会话 / 历史 / 异步任务
+
+| 方法 | 路径 | 参数 | 说明 |
+|---|---|---|---|
+| GET | `/sessions` | `cursor`, `limit=20`, `raw=1` | 会话列表（游标分页），返回带 `ms` |
+| GET | `/history` | `conversation_id`（必填）、`anchor_index`/`cursor`, `direction=1`, `limit=20`, `raw`, `timeout=25` | 某会话历史消息 |
+| GET | `/jobs` | – | 最近 20 个异步任务 |
+| GET | `/jobs/<tag>` | – | 单个异步任务结果 |
+
+### 图片代理 / TV 输入框（机顶盒场景）
+
+| 方法 | 路径 | 参数 | 说明 |
+|---|---|---|---|
+| GET | `/img` | `u=<urlencoded 原图地址>` | 宿主代取图片并落盘缓存到 `RT_IMGCACHE`，给只能访问内网的 TV 用 |
+| POST | `/tv/push` | `{text}` | 把一句话塞进 TV 前台输入框（**不发送**），返回 `seq` |
+| GET | `/tv/pull` | `since=<seq>`, `ui=<view>` | TV 轮询取新文本，只有新内容才给 `text` |
+| POST | `/inject` | `{text, clear?}` | 哑输入法注入当前焦点输入框（Android，默认输入法须为 `com.zxtt.dumbime`），绝不发送 |
+| GET | `/inject/status` | – | 当前输入法、前台 view、TV 界面状态 |
+
+### 控制口令（一次性执行后退出，改完不用重启）
+
+```bash
+rt-poc-sign api on|off   # 写 <RT_HOME>/devlink/api.on
+rt-poc-sign exec on|off  # 写 <RT_HOME>/devlink/exec.off
+rt-poc-sign status       # device_id / api / exec / pid / listen / dir
+```
+
+### 客户端下发的本地工具（devlink 侧）
+
+`Bash`（支持 `run_in_background`）、`Read`、`Write`、`Edit`、`Glob`、`Grep`、`TaskOutput`、`TaskStop`，
+以及 `local.workspace.apply`、`sandbox`（仅 release）。后台任务的输出落在 `<RT_HOME>/rtpoc-bg/task-*.log`，
+末尾自动带 `[BG_EXIT=<rc>]`，`TaskStop` 按进程组整组 kill。
+
+没实现的工具名回 `(unsupported tool: X)`；日志里 `### TOOL name="X" ... input={…}` 会打出下发的参数，
+照着补就行。
+
+## 一个进程，两种 bin target
+
+| 二进制 | 包含 | 用途 |
+|---|---|---|
+| `rt-poc-sign` | devlink + HTTP API + QuickJS 签名 | **推荐，二合一**；`--features sign` 构建，需 C 工具链 |
+| `rt-poc` | 只有 devlink | 精简版，给编不出 QuickJS 的平台（Windows 等） |
 
 签名用的豆包前端 JS 不入库（第三方产物），构建时 `build.rs` 会写占位文件；要用真签名就把文件放到 `assets/` 再编。
-设备执行器本身**不需要**签名服务。
+单纯做设备保活用 `rt-poc` 就够，`rt-poc-sign` 加 `RT_API=0` 起也是同样的行为。
+
+### 下载（GitHub Release）
+
+从 `v1.3.3` 起每个 tag 都挂预编译产物：
+
+| 文件 | 平台 |
+|---|---|
+| `rt-poc-sign-linux-aarch64` | Linux/Android arm64（Armbian .41、多数 arm64 盒子） |
+| `rt-poc-sign-linux-armv7` | Android armv7（E900V22C 这类老 TV 盒子） |
+| `rt-poc-sign-linux-x86_64` | x86_64 Linux / 云主机 |
+
+```bash
+curl -L -o rt-poc-sign \
+  https://github.com/tonsr/doubao-cli-rust/releases/latest/download/rt-poc-sign-linux-aarch64
+chmod +x rt-poc-sign
+```
 
 ## 平台支持
 

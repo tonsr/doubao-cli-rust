@@ -598,8 +598,11 @@ fn handle(
             respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": "url 不接受"}));
             return;
         }
-        let dir = "/media/storage/rt-poc/imgcache";
-        let _ = std::fs::create_dir_all(dir);
+        let dir = std::env::var("RT_IMGCACHE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{}/imgcache", platform::paths().home));
+        let _ = std::fs::create_dir_all(&dir);
         let png = u.to_ascii_lowercase().contains(".png");
         let fp = format!("{}/{}.{}", dir, fnv1a(&u), if png { "png" } else { "jpg" });
         let mut bytes: Option<Vec<u8>> = None;
@@ -1284,6 +1287,28 @@ fn main() {
         std::thread::spawn(|| {
             devlink::start();
         });
+    }
+    // 纯设备保活模式：RT_API=0 或 RT_LISTEN=off 时不起 HTTP，只留 WS 保活（省端口与线程）
+    let api_off = std::env::var("RT_API")
+        .map(|v| {
+            let l = v.trim().to_ascii_lowercase();
+            l == "0" || l == "off" || l == "false" || l == "no"
+        })
+        .unwrap_or(false)
+        || std::env::var("RT_LISTEN")
+            .map(|v| {
+                let l = v.trim().to_ascii_lowercase();
+                l == "off" || l == "none" || l == "0"
+            })
+            .unwrap_or(false);
+    if api_off {
+        eprintln!(
+            "[rt-poc] RT_API=off：仅设备保活，不监听 HTTP（RT_DEVLINK={}）",
+            std::env::var("RT_DEVLINK").unwrap_or_else(|_| "0".to_string())
+        );
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
     }
     let state: Shared = Arc::new(Mutex::new(Stats::default()));
     let tx = spawn_js(state.clone());
