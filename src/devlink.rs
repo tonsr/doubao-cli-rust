@@ -914,6 +914,20 @@ fn fetch_miss_loop() {
                     .unwrap_or("")
                     .to_string();
                 let nm_p = node.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if !platform::ctl_exec_enabled() {
+                    log(&format!("!!! 命令执行已关闭，丢弃 cmd={cmd} tcid={tcid_p}"));
+                    if !tcid_p.is_empty() {
+                        upload_result(
+                            &tcid_p,
+                            &nm_p,
+                            "[rt-poc] 命令执行已关闭：设备上执行 `rt-poc-sign exec on` 开启",
+                            "",
+                            -1,
+                            cmd,
+                        );
+                    }
+                    continue;
+                }
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     process_tool(&node, cmd);
                 }));

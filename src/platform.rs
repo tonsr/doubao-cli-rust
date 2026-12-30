@@ -204,3 +204,26 @@ pub fn ua() -> String {
     };
     format!("doubao-cli/2.42.1 ({os}; {arch})")
 }
+
+/// ---- 运行时开关（文件存在即生效，守护进程每次处理前现查，改完不用重启）----
+/// API 开关：`rt-poc-sign api on` 建 `devlink/api.on`，`api off` 删除。
+pub fn ctl_api_on() -> bool {
+    devlink_dir().join("api.on").exists()
+}
+
+/// 命令执行开关：默认开；`rt-poc-sign exec off` 建 `devlink/exec.off` 关闭。
+pub fn ctl_exec_enabled() -> bool {
+    !devlink_dir().join("exec.off").exists()
+}
+
+/// 建/删控制文件，返回是否成功。
+pub fn ctl_set(name: &str, on: bool) -> bool {
+    let d = devlink_dir();
+    let _ = std::fs::create_dir_all(&d);
+    let p = d.join(name);
+    if on {
+        std::fs::write(&p, b"1").is_ok()
+    } else {
+        std::fs::remove_file(&p).is_ok() || !p.exists()
+    }
+}

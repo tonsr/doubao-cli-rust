@@ -100,10 +100,28 @@ pub fn body_of(cid: &str, txt: &str) -> (String, String) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    let v = json!({
+    // 空会话 id 时服务端要新建会话，字段写法有几种口径，用 RT_NEWCONV 试：
+    //   lcid(默认) = conversation_id 空 + local_conversation_id=uuid
+    //   zero       = conversation_id "0"
+    //   absent     = client_meta 里不带 conversation_id 键
+    let ncmode = std::env::var("RT_NEWCONV").unwrap_or_default();
+    let mut drop_cid_key = false;
+    let (cid_f, lcid_f) = if cid.is_empty() {
+        match ncmode.as_str() {
+            "zero" => ("0".to_string(), String::new()),
+            "absent" => {
+                drop_cid_key = true;
+                (String::new(), String::new())
+            }
+            _ => (String::new(), uuid4()),
+        }
+    } else {
+        (cid.to_string(), String::new())
+    };
+    let mut v = json!({
         "client_meta": {
-            "conversation_id": cid,
-            "local_conversation_id": "",
+            "conversation_id": cid_f,
+            "local_conversation_id": lcid_f,
             "bot_id": BOT_ID,
             "last_section_id": LAST_SECTION,
             "last_message_index": LAST_MSG_INDEX,
@@ -151,6 +169,11 @@ pub fn body_of(cid: &str, txt: &str) -> (String, String) {
             "is_finish": "1", "commerce_credit_config_enable": "0"
         }
     });
+    if drop_cid_key {
+        if let Some(m) = v.get_mut("client_meta").and_then(|x| x.as_object_mut()) {
+            m.remove("conversation_id");
+        }
+    }
     (v.to_string(), mid)
 }
 
@@ -354,6 +377,7 @@ pub fn send_sse_sink(url: &str, body: &str, timeout_s: u64, sink: &mut dyn FnMut
     let mut err: Option<Value> = None;
     let mut last = String::new();
     let mut bad_frames = 0u64;
+    let mut conv_srv = String::new();
 
     // 一帧的边界是空行;data 可能被拆成多行(SSE 允许多条 data: 行,按 \n 拼),
     // 之前逐行当独立 JSON 解析,大帧会被整条丢掉 → 长回复缺段。
@@ -369,6 +393,21 @@ pub fn send_sse_sink(url: &str, body: &str, timeout_s: u64, sink: &mut dyn FnMut
                     err = Some(d.clone());
                 } else {
                     events += 1;
+                    // 不带 conversation_id 发出去时，新会话 id 只在流里出现，抽第一处回给调用方
+                    if conv_srv.is_empty() {
+                        if let Some(p) = data.find("\"conversation_id\":") {
+                            let rest = &data[p + 18..];
+                            let cand: String = rest
+                                .trim_start()
+                                .trim_start_matches('"')
+                                .chars()
+                                .take_while(|c| c.is_ascii_digit())
+                                .collect();
+                            if cand.len() >= 10 {
+                                conv_srv = cand;
+                            }
+                        }
+                    }
                     sink(&ev, &data);
                     last_data = data.chars().take(240).collect();
                     if ev == "STREAM_CHUNK" {
@@ -413,10 +452,11 @@ pub fn send_sse_sink(url: &str, body: &str, timeout_s: u64, sink: &mut dyn FnMut
         }
     }
     let conv = conv_of_body(body);
+    let conv_out = if conv_srv.is_empty() { conv } else { conv_srv };
     let mut out = json!({
         "ok": err.is_none(),
         "message_id": mid,
-        "conversation_id": conv,
+        "conversation_id": conv_out,
         "chunks": chunks,
         "events": events,
         "bad_frames": bad_frames,

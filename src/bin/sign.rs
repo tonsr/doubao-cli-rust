@@ -431,6 +431,16 @@ fn handle(
     let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_string();
     let is_post = req_line.starts_with("POST");
 
+    // 运行时开关：api 未开启时除 /health 外一律 503，改开关不用重启进程
+    if !path.starts_with("/health") && !platform::ctl_api_on() {
+        respond(
+            &mut stream,
+            "503 Service Unavailable",
+            &json!({"ok": false, "err": "API 未开启：设备上执行 `rt-poc-sign api on`"}),
+        );
+        return;
+    }
+
     // 可选鉴权：设了 RT_TOKEN 才校验，否则保持原来的裸奔行为（不影响老客户端）
     let need = std::env::var("RT_TOKEN").unwrap_or_default();
     if !need.is_empty()
@@ -1086,6 +1096,19 @@ Cache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
         };
         let (surl, sign_ms) = signed;
         let mut res = svc::send_sse(&surl, &b, tmo);
+        // 空 cid 发出去后，把 /resume 用的记录挂到服务端新建的会话 id 上
+        if conv.is_empty() {
+            if let Some(nc) = res.get("conversation_id").and_then(|x| x.as_str()).map(|s| s.to_string()) {
+                if !nc.is_empty() {
+                    let mut g = RECALL.lock().unwrap();
+                    for e in g.iter_mut() {
+                        if e.0.is_empty() {
+                            e.0 = nc.clone();
+                        }
+                    }
+                }
+            }
+        }
         if let Some(o) = res.as_object_mut() {
             o.insert("sign_ms".into(), json!(sign_ms));
             o.insert("total_ms".into(), json!(t0.elapsed().as_millis() as u64));
@@ -1162,9 +1185,105 @@ Cache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
     respond(&mut stream, "404 Not Found", &json!({"ok": false, "err": "not found"}));
 }
 
+/// RT_HOME 不在运行中实例的目录时给个显眼提示：控制文件语义是"改运行实例所在目录"，
+/// 敲错 RT_HOME 会静默写到别处（Android 默认 /data/local/tmp、Unix 默认 /root）。
+/// 控制口令的目标目录：优先 RT_HOME；未设置时若当前目录下已有 devlink/dev.txt
+/// 就当那是实例目录（.53 上习惯 cd 到实例目录再敲），否则退回平台默认。
+fn ctl_dir() -> std::path::PathBuf {
+    if std::env::var("RT_HOME").map(|v| !v.trim().is_empty()).unwrap_or(false) {
+        return platform::devlink_dir();
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let d = cwd.join("devlink");
+        if d.join("dev.txt").exists() {
+            return d;
+        }
+    }
+    platform::devlink_dir()
+}
+
+fn ctl_dev(d: &std::path::Path) -> String {
+    std::fs::read_to_string(d.join("dev.txt"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn ctl_write(d: &std::path::Path, name: &str, on: bool) -> bool {
+    let _ = std::fs::create_dir_all(d);
+    let p = d.join(name);
+    if on {
+        std::fs::write(&p, b"1").is_ok()
+    } else {
+        std::fs::remove_file(&p).is_ok() || !p.exists()
+    }
+}
+
+fn ctl_exists(d: &std::path::Path, name: &str) -> bool {
+    d.join(name).exists()
+}
+
+fn warn_home(d: &std::path::Path) -> String {
+    if d.join("dev.txt").exists() {
+        String::new()
+    } else {
+        " !!! 该目录下没有 dev.txt，不像运行中实例的 RT_HOME；请 cd 到实例目录或带 RT_HOME=<实例目录>".to_string()
+    }
+}
+
 fn main() {
+    // 控制口令（一次性执行后退出）：api on|off、exec on|off、status
+    let a: Vec<String> = std::env::args().collect();
+    if let Some(sub) = a.get(1).map(|s| s.as_str()) {
+        let on = matches!(a.get(2).map(|s| s.as_str()), Some("on") | Some("1") | Some("true"));
+        match sub {
+            "api" => {
+                let d = ctl_dir();
+                let ok = ctl_write(&d, "api.on", on);
+                println!(
+                    "api {} {} dir={} dev={}{}",
+                    if on { "on" } else { "off" },
+                    if ok { "ok" } else { "fail" },
+                    d.display(),
+                    ctl_dev(&d),
+                    warn_home(&d)
+                );
+                return;
+            }
+            "exec" => {
+                let d = ctl_dir();
+                let ok = ctl_write(&d, "exec.off", !on);
+                println!(
+                    "exec {} {} dir={} dev={}{}",
+                    if on { "on" } else { "off" },
+                    if ok { "ok" } else { "fail" },
+                    d.display(),
+                    ctl_dev(&d),
+                    warn_home(&d)
+                );
+                return;
+            }
+            "status" => {
+                let d = ctl_dir();
+                println!(
+                    "device_id={} api={} exec={} pid={} listen={} dir={}{}",
+                    ctl_dev(&d),
+                    if ctl_exists(&d, "api.on") { "on" } else { "off" },
+                    if ctl_exists(&d, "exec.off") { "off" } else { "on" },
+                    std::process::id(),
+                    std::env::var("RT_LISTEN").unwrap_or_else(|_| LISTEN_DEFAULT.to_string()),
+                    d.display(),
+                    warn_home(&d)
+                );
+                return;
+            }
+            _ => {}
+        }
+    }
+    // 设备链路单开线程，主线程留给 HTTP：一个进程同时提供 WS 与 8399
     if std::env::var("RT_DEVLINK").map(|v| v == "1" || v == "true").unwrap_or(false) {
-        devlink::start();
+        std::thread::spawn(|| {
+            devlink::start();
+        });
     }
     let state: Shared = Arc::new(Mutex::new(Stats::default()));
     let tx = spawn_js(state.clone());
@@ -1177,7 +1296,15 @@ fn main() {
         bridge::start();
     }
     let listen = std::env::var("RT_LISTEN").unwrap_or_else(|_| LISTEN_DEFAULT.to_string());
-    let listener = TcpListener::bind(&listen).expect("bind");
+    let listener = match TcpListener::bind(&listen) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("!!! bind {listen} 失败: {e}（仅设备模式，API 不可用）");
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+    };
     eprintln!("[rt-poc] listening {listen} rss={}KB", rss_kb());
     for conn in listener.incoming() {
         match conn {
