@@ -214,6 +214,14 @@ curl -L -o rt-poc-sign \
 chmod +x rt-poc-sign
 ```
 
+Release 尚未生成或在排队时，可直接从仓库内取（已入库的 arm64 / armv7 / x86_64 三平台产物）：
+
+```bash
+curl -L -o rt-poc-sign \
+  https://github.com/tonsr/doubao-cli-rust/raw/main/dist/v1.3.5/rt-poc-sign-linux-aarch64
+chmod +x rt-poc-sign
+```
+
 ## 平台支持
 
 | 目标 | 编译方式 | 说明 |
