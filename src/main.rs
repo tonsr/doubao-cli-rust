@@ -8,6 +8,45 @@
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
+    // rt-poc --install / --login / qr：自举安装、扫码登录、终端渲染二维码
+    // 这三个不需要内嵌 QuickJS，全平台（含 Windows 纯执行器构建）都可用。
+    if matches!(
+        args.get(1).map(|s| s.as_str()),
+        Some("--install") | Some("install")
+    ) {
+        let force = args.iter().any(|x| x == "--force" || x == "-f");
+        std::process::exit(rtpoc::install::do_install(None, force));
+    }
+    if matches!(
+        args.get(1).map(|s| s.as_str()),
+        Some("--login") | Some("login")
+    ) {
+        std::process::exit(rtpoc::install::login_run());
+    }
+    if matches!(
+        args.get(1).map(|s| s.as_str()),
+        Some("qr") | Some("--qr")
+    ) {
+        let path = args
+            .get(2)
+            .cloned()
+            .unwrap_or_else(|| format!("{}/qr.png", rtpoc::platform::paths().dir));
+        let r = std::fs::read(&path)
+            .map_err(|e| format!("读 {path}: {e}"))
+            .and_then(|d| rtpoc::qrterm::decode_png(&d))
+            .and_then(|img| rtpoc::qrterm::to_art(&img));
+        match r {
+            Ok(a) => {
+                println!("{a}");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("[qr] {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     // rt-poc devices / rt-poc devices --json
     if args.len() > 1 && (args[1] == "devices" || args[1] == "dev") {
         rtpoc::devlink::print_devices(args.iter().any(|a| a == "--json"));
@@ -162,23 +201,6 @@ fn main() {
     let home = rtpoc::platform::home_str();
     let unknown = args.get(1).cloned();
 
-    // `--login` / `--install` / `qr` 只存在于签名服务 bin（rt-poc-sign），先单独指路
-    if matches!(
-        unknown.as_deref(),
-        Some("--login") | Some("-login") | Some("login")
-            | Some("--install") | Some("install")
-            | Some("qr") | Some("--qr")
-    ) {
-        let a = unknown.as_deref().unwrap_or("");
-        eprintln!(
-            "[rt-poc] `{a}` 是签名服务程序的子命令，rt-poc 本体没有。\n\
-             Linux / Android：  RT_HOME={home} rt-poc-sign {a}\n\
-             Windows / musl：   构建里没有内嵌 QuickJS，扫码登录不可用；\n\
-             可把别的机器生成的 {home}/devlink/ck.txt 拷到本机同名路径复用（ck 与 device_id 不绑定）。"
-        );
-        std::process::exit(3);
-    }
-
     if let Some(u) = unknown.as_deref() {
         eprintln!("[rt-poc] 未知子命令：{u}");
     } else {
@@ -193,17 +215,16 @@ fn main() {
 
     eprintln!(
         "用法：rt-poc <子命令>\n\n\
-         设备执行器（跨平台，纯执行器构建不含内嵌 QuickJS）\n\
+         设备执行器（跨平台，安装/登录已内置，不需要内嵌 QuickJS）\n\
          常驻执行                        RT_DEVLINK=1 RT_HOME={home} rt-poc\n\
+         --install [--force]             自举安装；没有 ck 时直接在终端出登录二维码\n\
+         --login                         只扫码登录，拿到 cookie / ck\n\
+         qr [png路径]                    把二维码 PNG 渲染成终端字符画\n\
          devices [--json]                列出已知设备\n\
          remove-device <名字|device_id>  撤销设备控制权\n\
          run '<cmd>' [秒]                本地跑一条命令（排障，默认 180s）\n\
          send-result <tcid> <sandbox_id|-> <text...>   补发工具结果\n\n\
-         签名服务（独立程序 rt-poc-sign，sign 特性构建，仅 Unix）\n\
-         --login          扫码登录拿 ck\n\
-         --install        自举安装（无 ck 时终端直接打印二维码）\n\
-         qr <qr.png>      把二维码 PNG 渲染成终端字符画\n\
-         sessions / history / send       会话与消息接口"
+         签名服务（可选构建 rt-poc-sign，仅 Unix）：sessions / history / send / api / exec / status"
     );
     std::process::exit(2);
 }
