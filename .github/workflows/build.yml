@@ -115,11 +115,11 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: 放入仓库内已验证的预编译二进制
+      - name: 放入仓库内已验证的预编译二进制（CI 编不了的 aarch64 / android sign 版）
         run: |
           mkdir -p dist
-          ls -lh skills/rt-poc-installer/bin || true
-          cp -f skills/rt-poc-installer/bin/rt-poc-* dist/ || true
+          ls -lh prebuilt || true
+          cp -f prebuilt/rt-poc-* dist/ || true
           echo "--- 待发布资产 ---"
           ls -lh dist
 
@@ -133,12 +133,11 @@ jobs:
           STAGE="pkg/$PKG"
           mkdir -p "$STAGE/bin"
           # 仓库内预编译（aarch64 / android armv7：CI 编不了内嵌 QuickJS 的两份）
-          cp -f skills/rt-poc-installer/bin/rt-poc-* "$STAGE/bin/" || true
+          cp -f prebuilt/rt-poc-* "$STAGE/bin/" || true
           # CI 现编产物，同名覆盖
           for f in dist/rt-poc-*; do cp -f "$f" "$STAGE/bin/"; done
-          cp -f skills/rt-poc-installer/install.sh "$STAGE/install.sh"
           cp -f README.md "$STAGE/README.md"
-          chmod +x "$STAGE"/bin/* "$STAGE/install.sh"
+          chmod +x "$STAGE"/bin/*
           ( cd "$STAGE" && sha256sum bin/* > SHA256SUMS && ls -l bin )
           tar -C pkg -czf "rt-poc-${TAG}.tar.gz" "$PKG"
           echo "--- 包内文件 ---"
@@ -168,11 +167,11 @@ jobs:
               echo "| \`bin/$n\` | $t | $(stat -c%s "$f") | \`$(sha256sum "$f" | cut -d' ' -f1)\` |"
             done
             echo
-            echo "另含 \`install.sh\`、\`README.md\`、\`SHA256SUMS\`。"
+            echo "另含 \`README.md\`、\`SHA256SUMS\`。"
             echo
             echo '```'
             echo "tar xzf rt-poc-${TAG}.tar.gz && cd rt-poc-${TAG}"
-            echo "RT_HOME=/opt/rt-poc ./bin/rt-poc-sign --install   # 没有 ck 时终端直接出登录二维码"
+            echo "RT_HOME=/opt/rt-poc ./bin/rt-poc-sign --install   # 有 ck 直接自举；没有才出登录二维码"
             echo '```'
             echo
             echo "\`--install\` / \`--login\` / \`qr\` 只在二合一那份里有；纯执行器（Windows、musl）跑这三个会明确报错指路。"

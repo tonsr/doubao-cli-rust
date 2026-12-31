@@ -20,7 +20,7 @@ UP="https://uploads.github.com/repos/$REPO"
 [ -n "${GITHUB_TOKEN:-}" ] || { echo "缺少 GITHUB_TOKEN"; exit 1; }
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN_DIR="$ROOT/skills/rt-poc-installer/bin"
+BIN_DIR="${BIN_DIR:-$ROOT/prebuilt}"
 [ -d "$BIN_DIR" ] || { echo "找不到 $BIN_DIR"; exit 1; }
 
 AUTH=(-H "Authorization: Bearer $GITHUB_TOKEN")
@@ -58,10 +58,12 @@ BODY_FILE="$(mktemp)"
     echo "| \`$n\` | $plat | $(stat -c%s "$f") | \`$(sha256sum "$f" | cut -d' ' -f1)\` |"
   done
   echo
-  echo "安装："
+  echo "安装（手动三条）："
   echo
   echo '```'
-  echo "curl -fsSL https://raw.githubusercontent.com/$REPO/HEAD/skills/rt-poc-installer/install.sh | bash"
+  echo "curl -L -o rt-poc <本页对应平台的资产链接>"
+  echo "chmod +x rt-poc && RT_HOME=/opt/rt-poc ./rt-poc --install   # 有 ck 直接自举，没有才出二维码"
+  echo "RT_HOME=/opt/rt-poc RT_DEVLINK=1 RT_LISTEN=127.0.0.1:8399 ./rt-poc"
   echo '```'
   echo
   echo "或直接下载对应二进制：无 ck 时跑 \`./rt-poc-sign --install\` 会在终端打印登录二维码。"

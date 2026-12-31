@@ -244,7 +244,7 @@ rt-poc-<tag>/
   bin/rt-poc-linux-armv7            纯执行器（armv7 glibc）
   bin/rt-poc-windows-x86_64.exe     纯执行器（Windows msvc）
   bin/rt-poc-sign-windows-x86_64.exe  带 QuickJS（Windows msvc，clang-cl 编）
-  install.sh   README.md   SHA256SUMS
+  README.md   SHA256SUMS
 ```
 
 ```bash
@@ -359,18 +359,46 @@ src/bin/sign.rs  内嵌 QuickJS 签名服务（sign 特性）
   `report_device` 登记进 cookie 所属账号。全程只是“报一台自己的机器”，不做批量造号、不做账号共享。
 - 仅用于自己账号下的自有设备；不要拿去做批量注册或账号共享。
 
-## 让豆包自己把这个流程装上（推荐）
+## 手动部署（三步，不依赖任何安装器）
 
-不想读文档、不想敲命令，直接把这句话丢给豆包：
+没有一键安装脚本，也不需要。三件事：
 
-> 帮我装这个技能 https://raw.githubusercontent.com/tonsr/doubao-cli-rust/HEAD/skills/rt-poc-installer/SKILL.md
+```bash
+# 1) 取二进制：从 Release 下你自己平台那一个（或整包全拿）
+curl -L -o rt-poc https://github.com/tonsr/doubao-cli-rust/releases/download/v1.4.14/rt-poc-linux-aarch64
+chmod +x rt-poc
 
-豆包读完 `skills.md` 会自己把技能落到本地。之后你只要说：
+# 2) 落身份：给一份 ck 就行（没 ck 会先在终端出登录二维码）
+RT_HOME=/opt/rt-poc ./rt-poc --install
+#   [install] device_id=1798713900701234 pc_uuid=… name=rt-poc-701234
+#   [install] <<< 启动 report_device -> {"code":0,…}
+#   [install] OK 上线成功 device_id=1798713900701234
 
-> 装一台 rt-poc 设备
+# 3) 常驻：交给 systemd / crontab / nohup，进程自己连 WS + 开 8399
+RT_HOME=/opt/rt-poc RT_DEVLINK=1 RT_LISTEN=127.0.0.1:8399 ./rt-poc
+```
 
-技能就地走完，不切环境：问一句目标机系统/架构 → 有现成凭证就直接复用，没有才扫码一次 → 回一条能复制粘贴的安装命令。
+`--install` 是幂等的：`devlink/dev.txt` 已经有合法 id 就直接早退，加 `--force` 才换新身份。想指定 id/名字就
+`RT_INSTALL_ID=… RT_INSTALL_NAME=…`。
 
-把那条命令复制到任意目标机器上跑（Linux aarch64 / Android armv7），跑完豆包客户端设备列表里就多一台能执行命令的设备。
+常驻单元示例（Linux）：
 
-整个过程你只做两件事：**给一份账号凭证**（已有设备就直接复用，没有才扫一次码），**把最后那条命令复制到目标机执行**。
+```ini
+# /etc/systemd/system/rt-poc.service
+[Unit]
+Description=rt-poc device executor
+After=network-online.target
+
+[Service]
+Environment=RT_HOME=/opt/rt-poc RT_DEVLINK=1 RT_LISTEN=127.0.0.1:8399
+ExecStart=/opt/rt-poc/rt-poc
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+平台差异（Android 盒子、Windows）见上面的「平台支持」表；`RT_HOME` 在 Android 用 `/data/local/tmp`、Windows 用
+`%USERPROFILE%`。跑完去豆包客户端设备列表里确认状态是「在线」，再发一句 `echo ok` 验执行链路。
+
