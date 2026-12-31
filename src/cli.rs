@@ -1,8 +1,9 @@
-//! 两个 bin（rt-poc / rt-poc-sign）共用的 CLI 子命令分发。
+//! CLI 子命令分发。
 //!
-//! 目的：rt-poc-sign 是超集，除了它自己的 api/exec/status 与 8399 服务，
-//! 也要能跑本体全部子命令（install/login/qr/devices/run/sessions/history…），
-//! 这样用户下一个 exe 就够用，不用再记哪个版本有哪些命令。
+//! 唯一的发布形态是 rt-poc-sign（带内嵌 QuickJS）：它除了自己的 api/exec/status 与 8399 服务，
+//! 还要能跑本体全部子命令（install/login/qr/devices/run/sessions/history…），
+//! 这样一个 exe 就够用，不用记哪个版本有哪些命令。
+//! `src/bin/rt-poc.rs` 那个不链 QuickJS 的小构建只作本地调试，共用这份分发。
 //!
 //! 约定：命中子命令就执行并返回退出码；不命中返回 None，由调用方继续走常驻逻辑。
 
@@ -15,7 +16,7 @@ pub fn print_usage(home: &str, sign: bool) {
     out.push_str(&format!(
         "  常驻执行                        RT_DEVLINK=1 RT_HOME={home} <程序>\n"
     ));
-    out.push_str("  --install [--force]             自举安装；没有 ck 时直接在终端出登录二维码\n");
+    out.push_str("  --install [--force]             自举安装；有 ck 直接自举，没有才在终端出登录二维码\n");
     out.push_str("  --login                         只扫码登录，拿到 cookie / ck\n");
     out.push_str("  qr [png路径]                    把二维码 PNG 渲染成终端字符画\n");
     out.push_str("  devices [--json]                列出已知设备\n");
@@ -26,20 +27,25 @@ pub fn print_usage(home: &str, sign: bool) {
     out.push_str("  sessions [条数]                 列出会话\n");
     out.push_str("  history <会话id> [条数] [anchor] [方向] [raw]   拉历史\n");
     if sign {
-        out.push_str("\n发消息（要算 a_bogus，只有带 QuickJS 的 rt-poc-sign 有）\n");
-        out.push_str("  send '<文本>' <会话id>          发一条消息并打印回复\n");
-        out.push_str("  api on|off                      开/关 8399 HTTP API\n");
-        out.push_str("  exec on|off                     开/关远端命令执行\n");
-        out.push_str("  status                          device_id/api/exec/pid/in_flight/listen\n");
-        out.push_str("\nHTTP（起服务后默认只绑 127.0.0.1:8399，外部别进局域网）\n");
-        out.push_str("  POST /sign {url,body}           a_bogus 签名\n");
-        out.push_str("  POST /send {conv,text}          发消息\n");
-        out.push_str("  GET  /sessions?limit=10         会话列表\n");
-        out.push_str("  GET  /history?conv=..&limit=20  历史消息\n");
-        out.push_str("  GET  /health                    引擎/签名计数\n");
-        out.push_str("  POST /upload  GET /file_url     图片上传与直链\n");
-        out.push_str("\n环境变量：RT_HOME（默认 ~） RT_DEVLINK=0|1 RT_LISTEN=127.0.0.1:8399\n");
+        out.push_str("\n发消息与控制（要算 a_bogus，内嵌 QuickJS 提供）\n");
+        out.push_str("  send '<文本>' [会话id]           发一条消息并打印回复（不给 id 会新建会话，易触发验证）\n");
+        out.push_str("  api on|off                      开/关 8399 HTTP API（默认关：关时除 /health /rss 外一律 503）\n");
+        out.push_str("  exec on|off                     开/停接收端下发的命令与工具\n");
+        out.push_str("  status                          打印 device_id / api / exec / pid / in_flight / listen / dir\n");
+        out.push_str("\nHTTP（只绑 127.0.0.1:8399，不进局域网；开关是 devlink/api.on 文件，改完不用重启进程）\n");
+        out.push_str("  POST /sign                      {url,body}        → a_bogus\n");
+        out.push_str("  POST /send                      {conv,text}       发消息（conv 要给已存在的会话 id）\n");
+        out.push_str("  POST /upload                    {path}|{b64}     图片上传，拿 identifier\n");
+        out.push_str("  POST /file_url                  {uri,identifier}  换可访问直链（main_url）\n");
+        out.push_str("  GET  /sessions?limit=10                           会话列表\n");
+        out.push_str("  GET  /history?conv=..&limit=20                    历史消息\n");
+        out.push_str("  GET  /img?url=..                                  图片代理（落盘缓存）\n");
+        out.push_str("  GET  /health                                      引擎加载状态、签名计数（不受开关限制）\n");
+        out.push_str("  GET  /rss                                         进程内存（不受开关限制）\n");
+        out.push_str("  鉴权：设了 RT_TOKEN 就得带头 X-Token: <值> 或 ?token=<值>\n");
+        out.push_str("\n环境变量：RT_HOME(默认~) RT_DEVLINK=0|1 RT_LISTEN=127.0.0.1:8399 RT_API=0|1 RT_TOKEN=.. \n");
         out.push_str("          RT_DOMAINS=<bdms-sdk.js/entry.js 目录> RT_CA_FILE=<自签根证书 pem，冒号分隔>\n");
+        out.push_str("          RT_IMGCACHE=</img 缓存目录> RT_INSTALL_CK / RT_INSTALL_ID / RT_INSTALL_SKIP_CLOUD…\n");
     }
     print!("{out}");
 }

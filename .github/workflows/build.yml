@@ -14,7 +14,7 @@ permissions:
   contents: write
 
 jobs:
-  # 尽力而为：能编就编，编不过不影响发版（纯设备执行器，不含内嵌 QuickJS）
+  # 发布产物只有一份：带内嵌 QuickJS 的二合一（rt-poc-sign）。纯执行器不再发布。
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -24,8 +24,6 @@ jobs:
       matrix:
         include:
           - { name: linux-x86_64,      os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
-          - { name: linux-x86_64-musl, os: ubuntu-22.04, target: x86_64-unknown-linux-musl }
-          - { name: linux-armv7,       os: ubuntu-22.04, target: armv7-unknown-linux-gnueabihf, cross: gcc-arm-linux-gnueabihf }
           - { name: windows-x86_64,    os: windows-2022, target: x86_64-pc-windows-msvc }
 
     steps:
@@ -35,34 +33,6 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: 交叉编译依赖（Linux 异构）
-        if: matrix.cross
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ${{ matrix.cross }}
-
-      - name: 配置 musl 工具链
-        if: matrix.target == 'x86_64-unknown-linux-musl'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-          echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> $GITHUB_ENV
-          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" >> $GITHUB_ENV
-
-      - name: 配置 Linux 交叉链接器
-        if: matrix.cross
-        run: |
-          case "${{ matrix.target }}" in
-            armv7-unknown-linux-gnueabihf)
-              echo "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc" >> $GITHUB_ENV
-              echo "CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc" >> $GITHUB_ENV ;;
-          esac
-
-      - name: 构建（默认不含内嵌 QuickJS）
-        run: cargo build --release --bin rt-poc --target ${{ matrix.target }}
-
-      # 只有宿主架构能可靠编出 sign 版（内嵌 QuickJS 走 build.rs 现编）；
-      # aarch64 / android 的 libqjs.a 走仓库内预编译产物，见 release job。
       - name: 构建签名服务（x86_64 Linux）
         if: matrix.name == 'linux-x86_64'
         run: cargo build --release --bin rt-poc-sign --features sign --target ${{ matrix.target }}
@@ -76,7 +46,6 @@ jobs:
           if not exist dist mkdir dist
           cargo build --release --bin rt-poc-sign --features sign --target ${{ matrix.target }} > build-win.log 2>&1
           type build-win.log
-          copy /Y build-win.log dist\rt-poc-msvc-build.log
           if exist target\${{ matrix.target }}\release\rt-poc-sign.exe (copy /Y target\${{ matrix.target }}\release\rt-poc-sign.exe dist\rt-poc-sign-${{ matrix.name }}.exe)
 
       - name: 打包产物
@@ -85,10 +54,8 @@ jobs:
           ext=""
           [[ "${{ matrix.target }}" == *windows* ]] && ext=".exe"
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/rt-poc$ext" "dist/rt-poc-${{ matrix.name }}$ext" || exit 1
-          if [ -f "target/${{ matrix.target }}/release/rt-poc-sign$ext" ]; then
-            cp "target/${{ matrix.target }}/release/rt-poc-sign$ext" "dist/rt-poc-sign-${{ matrix.name }}$ext"
-          fi
+          # 唯一产物：二合一（含 QuickJS）。编不出来就是真失败，不再拿纯执行器兜底。
+          cp "target/${{ matrix.target }}/release/rt-poc-sign$ext" "dist/rt-poc-sign-${{ matrix.name }}$ext" || exit 1
           ls -lh dist
 
       - uses: actions/upload-artifact@v4
@@ -160,9 +127,8 @@ jobs:
             for f in "$PKG"/bin/*; do
               n="$(basename "$f")"
               case "$n" in
-                rt-poc-sign-*) t="二合一（执行器+HTTP API+登录）" ;;
-                rt-poc-linux-aarch64|rt-poc-android-armv7) t="二合一（执行器+HTTP API+登录）" ;;
-                *) t="纯执行器" ;;
+                rt-poc-sign-*) t="二合一（执行器+HTTP API+签名）" ;;
+                *) t="（命名不带 sign 的旧格式，内容同样是二合一）" ;;
               esac
               echo "| \`bin/$n\` | $t | $(stat -c%s "$f") | \`$(sha256sum "$f" | cut -d' ' -f1)\` |"
             done
@@ -174,7 +140,8 @@ jobs:
             echo "RT_HOME=/opt/rt-poc ./bin/rt-poc-sign --install   # 有 ck 直接自举；没有才出登录二维码"
             echo '```'
             echo
-            echo "\`--install\` / \`--login\` / \`qr\` 只在二合一那份里有；纯执行器（Windows、musl）跑这三个会明确报错指路。"
+            echo "每份都是同一个二合一程序（设备执行 + 本地 HTTP API + `a_bogus` 签名），没有“功能少一点的版本”。"
+            echo "`--help` 里有全部子命令、HTTP 端点和环境变量说明。"
             echo
             echo "包 sha256：\`$(sha256sum "rt-poc-${TAG}.tar.gz" | cut -d' ' -f1)\`"
           } > NOTES.md

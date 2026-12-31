@@ -212,58 +212,65 @@ rt-poc-sign status       # device_id / api / exec / pid / listen / dir
 没实现的工具名回 `(unsupported tool: X)`；日志里 `### TOOL name="X" ... input={…}` 会打出下发的参数，
 照着补就行。
 
-## 两个 bin target：一个子集，一个超集
+## 只有一个产物：`rt-poc-sign`
 
-| 二进制 | 包含 | 用途 |
-|---|---|---|
-| `rt-poc` | devlink 执行器 + `--install` / `--login` / `qr` / `devices` / `run` / `sessions` / `history` | 子集，**不链 QuickJS**（1.4 MB），给编不了 JS 引擎的架构兜底 |
-| `rt-poc-sign` | `rt-poc` 的全部子命令 + `send` / `api` / `exec` / `status` + 本地 HTTP API + QuickJS 签名 | **超集（2.5 MB），推荐只下这一个**：一个 exe 既能跑设备执行，又能算 a_bogus 发消息 |
+发布里只有一类文件，全都是同一个二合一程序：设备执行（WS 长连 + 6001/6002/6003）+ 本地 HTTP API（8399）+
+`a_bogus` 签名（内嵌 QuickJS）。**没有“功能少一点的版本”，也没有第二个 exe 需要挑** —— 用法看 `--help`，那里面
+子命令、HTTP 端点、环境变量全列齐了。
 
-两个 bin 共用同一份子命令分发（`src/cli.rs`），所以 `--help` 在谁身上都有效；`rt-poc-sign --help` 会多打出发消息、HTTP 端点、环境变量三段。
+```
+rt-poc-sign-linux-x86_64        x86_64 Linux / 云主机（CI 现编）
+rt-poc-sign-linux-aarch64       aarch64 Linux / Armbian（带随 tag 上传的预编译）
+rt-poc-sign-android-armv7       Android armv7 / TV 盒子（NDK 编）
+rt-poc-sign-windows-x86_64.exe  Windows x86_64（msvc + clang-cl）
+```
 
-多出来的 1.1 MB 全是 `libqjs` 的目标码，不是常驻内存——QuickJS 只在每次 `/sign` 时跑 20 ms 就释放。拆两个的唯一理由是给没有 C 工具链、或磁盘极小的目标省下 JS 引擎。
+`src/bin/rt-poc.rs` 那个不链 QuickJS 的纯执行器保留在源码里，只用于「目标架构暂时编不出 JS 引擎时先打通执行
+链路」的本地调试，**不再出现在 release 里**。多出来的约 1.1 MB 全是 `libqjs` 的目标码，不吃常驻内存 —— QuickJS
+只在每次 `/sign` 时跑 20 ms 就释放。
 
-签名用的豆包前端 JS（`bdms-sdk.js`、`entry.js`）不进仓库，运行时优先读 `<RT_HOME>/domains/`（`RT_DOMAINS` 可覆盖），读不到才用编译期内嵌，两个都缺时 `/sign` 返回 503 并提示把 js 放到哪个目录。
+签名用的豆包前端 JS（`bdms-sdk.js`、`entry.js`）不进仓库，运行时优先读 `<RT_HOME>/domains/`（`RT_DOMAINS` 可覆盖），
+读不到才用编译期内嵌；两个都缺时 `/sign` 返回 503 并提示该把 js 放到哪。
 
 ### 下载（GitHub Release）
 
 每个 `v*` tag 推送后 CI（`.github/workflows/build.yml`）自动建 Release，**两个下法都有**：
 
-- 只想拿自己平台那一份 → 直接下对应的 `rt-poc-<平台>` 单文件（几百 KB ~ 2 MB）
+- 只想拿自己平台那一份 → 直接下对应的 `rt-poc-sign-<平台>` 单文件（2~3 MB）
 - 想一次全拿（或给多台异构机器部署）→ 下整包 `rt-poc-<tag>.tar.gz`，里面是同样的文件
 
 整包结构：
 
 ```
 rt-poc-<tag>/
-  bin/rt-poc-linux-aarch64          二合一（aarch64 Linux，如 Armbian）
-  bin/rt-poc-android-armv7          二合一（Android armv7，TV 盒子）
-  bin/rt-poc-sign-linux-x86_64      二合一（x86_64 Linux / 云主机）
-  bin/rt-poc-linux-x86_64           纯执行器
-  bin/rt-poc-linux-x86_64-musl      纯执行器（静态）
-  bin/rt-poc-linux-armv7            纯执行器（armv7 glibc）
-  bin/rt-poc-windows-x86_64.exe     纯执行器（Windows msvc）
-  bin/rt-poc-sign-windows-x86_64.exe  带 QuickJS（Windows msvc，clang-cl 编）
+  bin/rt-poc-sign-linux-x86_64       x86_64 Linux / 云主机
+  bin/rt-poc-sign-linux-aarch64      aarch64 Linux（Armbian、树莓派一类）
+  bin/rt-poc-sign-android-armv7      Android armv7（TV 盒子）
+  bin/rt-poc-sign-windows-x86_64.exe Windows x86_64
   README.md   SHA256SUMS
 ```
 
 ```bash
-TAG=v1.4.2
-# 只下自己平台（按 uname -m 选）
-curl -L -O "https://github.com/tonsr/doubao-cli-rust/releases/download/$TAG/rt-poc-linux-aarch64"
+TAG=v1.4.15
+# 只下自己平台那一个（按 uname -m 选）
+curl -L -O "https://github.com/tonsr/doubao-cli-rust/releases/download/$TAG/rt-poc-sign-linux-aarch64"
 
 # 或者下整包，一次全拿
 curl -L -O "https://github.com/tonsr/doubao-cli-rust/releases/download/$TAG/rt-poc-$TAG.tar.gz"
 tar xzf "rt-poc-$TAG.tar.gz" && cd "rt-poc-$TAG"
 
-RT_HOME=/opt/rt-poc ./rt-poc --install   # 有 ck/cookie 直接自举；什么凭证都没有才在终端打印二维码
+RT_HOME=/opt/rt-poc ./bin/rt-poc-sign --install   # 有 ck/cookie 直接自举；什么凭证都没有才打印二维码
 ```
 
-> `--install` 取 ck 的顺序：已有 `devlink/ck.txt` → `RT_INSTALL_CK=…` → 本机登录 cookie。**纯执行器构建**（不链
-> QuickJS）拿到本机 cookie 就直接当 ck 用；带内嵌 QuickJS 的构建默认会先去“云电脑代产一份干净的 ck”，失败自动
-> 回落本机 cookie，不想走那条路就设 `RT_INSTALL_SKIP_CLOUD=1`。`ak.txt` 跟这条路无关 —— 它永远是本机 `launch` 换的。
+> 命名说明：`rt-poc-sign-*` 是现在的统一格式。v1.4.14 及更早的 `rt-poc-linux-aarch64`、`rt-poc-android-armv7`
+> 内容上同样是二合一，只是名字没带 `sign`。
 
-> `--install` / `--login` / `qr` / `sessions` / `history` / `devices` / `run` / `--help` 在 **`rt-poc*` 每一份里都有**（纯 cookie + 终端渲染，不需要 QuickJS，Windows 也有）。`rt-poc-sign*` 在此基础上多 `send`、`api on|off`、`exec on|off`、`status`，以及本地 HTTP API（`/sign` `/send` `/sessions` `/history` `/health`）。
+> `--install` 取 ck 的顺序：已有 `devlink/ck.txt` → `RT_INSTALL_CK=…` → 本机登录 cookie。带着内嵌 QuickJS 的
+> 构建默认会先去“云电脑代产一份干净的 ck”，失败自动回落本机 cookie，不想走那条路就设 `RT_INSTALL_SKIP_CLOUD=1`。
+> `ak.txt` 跟这条路无关 —— 它永远是本机 `launch` 换的。
+
+> `--help` 是完整的用法清单：`--install` / `--login` / `qr` / `sessions` / `history` / `devices` / `run` / `send` /
+> `api on|off` / `exec on|off` / `status`，外加 HTTP 端点表和环境变量段。Windows 上是同一个程序，只是命令走 `cmd /C`。
 
 
 > **签名 JS 不再必须内嵌**：运行时优先读 `<RT_HOME>/domains/bdms-sdk.js` 与 `entry.js`（`RT_DOMAINS` 可覆盖），读不到才用编译期内嵌。所以预编译的 `rt-poc-sign*`（含 Windows 版）下载后把两个 js 丢进 `domains/` 就生效，`/sign`、`/send` 立刻可用，不用重编。
@@ -273,14 +280,13 @@ RT_HOME=/opt/rt-poc ./rt-poc --install   # 有 ck/cookie 直接自举；什么�
 
 | 目标 | 编译方式 | 说明 |
 |---|---|---|
-| linux x86_64 / aarch64 | `cargo build --release` | 首选 |
-| linux x86_64 musl | `--target x86_64-unknown-linux-musl` | 静态二进制，适合丢进任意发行版 |
-| linux armv7 | `--target armv7-unknown-linux-musleabihf` | 需要 `gcc-arm-linux-gnueabihf` |
-| android armv7 | `--target armv7-linux-androideabi`（NDK r25c clang） | TV 盒子（如 E900V22C / Android 9）。上报走 `android` 分支：`os=android`、版本取 `getprop ro.build.version.release`、`os_arch=armv7` |
+| linux x86_64 | `cargo build --release --bin rt-poc-sign --features sign` | 主形态，CI 现编 |
+| linux aarch64 | 同上（在 aarch64 机器上编） | CI 编不了内嵌 QuickJS，产物随 tag 上传到 `prebuilt/` |
+| android armv7 | `--target armv7-linux-androideabi`（NDK r25c clang） | TV 盒子（E900V22C / Android 9）。上报走 `android` 分支：`os=android`、版本取 `getprop ro.build.version.release`、`os_arch=armv7` |
+| android arm64 | NDK clang 交叉编译 | 见 [`docs/build.md`](docs/build.md)，注意 bionic 的 `strerror(11)="Try again"` |
 | macOS x86_64 / arm64 | 原生 `cargo build` | 可用，`malloc_trim` 自动跳过 |
-| Windows x86_64 (msvc) | `cargo build --release --bin rt-poc` | 子集执行器：`--install`/`--login`/`qr`/`sessions`/`history`；命令走 `cmd /C` |
-| Windows x86_64（sign 版） | msvc + `clang-cl` | `cargo build --release --bin rt-poc-sign --features sign`：`build.rs` 调 `qjs-build-clangcl.bat`（需要 VS2022 `vcvars64` + `clang-cl`）编出 `libqjs.lib`。产物与 msvc 本体同族，可正常跑；mingw 交叉编的 PE 版在本机会启动即 `0xC0000005`，已弃用 |
-| Android armv7 / arm64 | NDK clang 交叉编译 | 见 [`docs/build.md`](docs/build.md)，注意 bionic 的 `strerror(11)="Try again"` |
+| Windows x86_64 | msvc + `clang-cl` | `cargo build --release --bin rt-poc-sign --features sign`：`build.rs` 调 `qjs-build-clangcl.bat`（需要 VS2022 `vcvars64` + `clang-cl`）编出 `libqjs.lib`；mingw 交叉编的 PE 版在本机会启动即 `0xC0000005`，已弃用 |
+| linux x86_64 musl、linux armv7 glibc | **不再发布** | 这两个目标只编得出纯执行器（QuickJS 静态/交叉链接没过）。确实需要就按 [`docs/build.md`](docs/build.md) 自己编 |
 
 CI（`.github/workflows/build.yml`）在每个 `v*` tag 上编 x86_64 gnu/musl、armv7 gnu、windows(msvc，含 sign 版)、并带上仓库内已验证的 aarch64 / android-armv7 二合一，**Release 同时挂整包 `rt-poc-<tag>.tar.gz` 和每个平台的单文件**，按需取其一。
 
@@ -341,7 +347,7 @@ STS 在进程内缓存 50 分钟，`/upload` 连续调用不会重复签。
 
 ```
 src/devlink.rs   设备身份 + report_device + WS 循环 + 命令分发（核心，900 行）
-src/cli.rs       两个 bin 共用的子命令分发与 --help
+src/cli.rs       子命令分发与 --help（唯一的发布形态 rt-poc-sign 走这里）
 src/wss.rs       TLS WebSocket 客户端（rustls + ring，含 https_post/https_get）
 src/pbbp2.rs     frontier pbbp2 帧编解码
 src/svc.rs       豆包 HTTP 接口（走 curl 子进程）
@@ -365,17 +371,17 @@ src/bin/sign.rs  内嵌 QuickJS 签名服务（sign 特性）
 
 ```bash
 # 1) 取二进制：从 Release 下你自己平台那一个（或整包全拿）
-curl -L -o rt-poc https://github.com/tonsr/doubao-cli-rust/releases/download/v1.4.14/rt-poc-linux-aarch64
-chmod +x rt-poc
+curl -L -o rt-poc-sign https://github.com/tonsr/doubao-cli-rust/releases/download/v1.4.15/rt-poc-sign-linux-aarch64
+chmod +x rt-poc-sign
 
 # 2) 落身份：给一份 ck 就行（没 ck 会先在终端出登录二维码）
-RT_HOME=/opt/rt-poc ./rt-poc --install
+RT_HOME=/opt/rt-poc ./rt-poc-sign --install
 #   [install] device_id=1798713900701234 pc_uuid=… name=rt-poc-701234
 #   [install] <<< 启动 report_device -> {"code":0,…}
 #   [install] OK 上线成功 device_id=1798713900701234
 
 # 3) 常驻：交给 systemd / crontab / nohup，进程自己连 WS + 开 8399
-RT_HOME=/opt/rt-poc RT_DEVLINK=1 RT_LISTEN=127.0.0.1:8399 ./rt-poc
+RT_HOME=/opt/rt-poc RT_DEVLINK=1 RT_LISTEN=127.0.0.1:8399 ./rt-poc-sign
 ```
 
 `--install` 是幂等的：`devlink/dev.txt` 已经有合法 id 就直接早退，加 `--force` 才换新身份。想指定 id/名字就
@@ -391,7 +397,7 @@ After=network-online.target
 
 [Service]
 Environment=RT_HOME=/opt/rt-poc RT_DEVLINK=1 RT_LISTEN=127.0.0.1:8399
-ExecStart=/opt/rt-poc/rt-poc
+ExecStart=/opt/rt-poc/rt-poc-sign
 Restart=always
 RestartSec=5
 
