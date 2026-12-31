@@ -13,6 +13,30 @@
 
 #include "quickjs.h"
 
+/* MSVC / clang-cl（Windows msvc ABI）没有 popen/clock_gettime/CLOCK_REALTIME/nanosleep */
+#ifdef _WIN32
+#include <windows.h>
+#define popen  _popen
+#define pclose _pclose
+#define CLOCK_REALTIME 0
+static void qs_clock_gettime(struct timespec *ts) {
+    FILETIME ft;
+    ULARGE_INTEGER u;
+    GetSystemTimeAsFileTime(&ft);
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    u.QuadPart -= 116444736000000000ULL;
+    ts->tv_sec = (long)(u.QuadPart / 10000000ULL);
+    ts->tv_nsec = (long)((u.QuadPart % 10000000ULL) * 100ULL);
+}
+#define clock_gettime(clk, ts) qs_clock_gettime(ts)
+static int qs_nanosleep(const struct timespec *ts) {
+    if (ts) Sleep((DWORD)((double)ts->tv_sec * 1000.0 + (double)ts->tv_nsec / 1000000.0));
+    return 0;
+}
+#define nanosleep(a, b) ((void)(b), qs_nanosleep(a))
+#endif
+
 typedef struct QSHost {
     void *conn;
     int (*write)(void *conn, const void *buf, size_t n);

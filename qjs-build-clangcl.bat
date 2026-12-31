@@ -32,7 +32,7 @@ del /q *.obj 2>nul
 set "FAILED="
 for %%f in (qjs-src\quickjs.c qjs-src\cutils.c qjs-src\dtoa.c qjs-src\libregexp.c qjs-src\libunicode.c src\qs_shim.c src\qs_host.c) do (
   echo [qjs] %%f
-  "%CC%" /nologo /O2 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /DCONFIG_VERSION=\"2025-04-26\" /I qjs-src /c "%%f"
+  "%CC%" /nologo /O2 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_WARNINGS /DCONFIG_VERSION=\"2025-04-26\" /I qjs-src /I src\msvc_compat /FI malloc.h /c "%%f"
   if errorlevel 1 set "FAILED=1"
 )
 if defined FAILED (
