@@ -29,10 +29,13 @@ pub fn print_usage(home: &str, sign: bool) {
     if sign {
         out.push_str("\n发消息与控制（要算 a_bogus，内嵌 QuickJS 提供）\n");
         out.push_str("  send '<文本>' [会话id]           发一条消息并打印回复（不给 id 会新建会话，易触发验证）\n");
-        out.push_str("  api on|off                      开/关 8399 HTTP API（默认关：关时除 /health /rss 外一律 503）\n");
+        out.push_str("  api on|off                      放行/封锁 8399 上的端点（默认 off：除 /health /rss 一律 503；\n");
+        out.push_str("                                  监听本身另由 RT_API / RT_LISTEN 控制，默认是开着的）\n");
         out.push_str("  exec on|off                     开/停接收端下发的命令与工具\n");
         out.push_str("  status                          打印 device_id / api / exec / pid / in_flight / listen / dir\n");
-        out.push_str("\nHTTP（只绑 127.0.0.1:8399，不进局域网；开关是 devlink/api.on 文件，改完不用重启进程）\n");
+        out.push_str("\nHTTP（只绑 127.0.0.1:8399，不进局域网）——这是给同机客户端用的全量后端，\n");
+        out.push_str("      豆包 TV 就是这套：TV 只做 UI，发消息/传图/拿直链/拉历史全走这里。\n");
+        out.push_str("      两层开关：监听=RT_API/RT_LISTEN（默认开）；放行=devlink/api.on 文件（默认关，改完不用重启）\n");
         out.push_str("  POST /sign                      {url,body}        → a_bogus\n");
         out.push_str("  POST /send                      {conv,text}       发消息（conv 要给已存在的会话 id）\n");
         out.push_str("  POST /upload                    {path}|{b64}     图片上传，拿 identifier\n");
@@ -42,7 +45,7 @@ pub fn print_usage(home: &str, sign: bool) {
         out.push_str("  GET  /img?url=..                                  图片代理（落盘缓存）\n");
         out.push_str("  GET  /health                                      引擎加载状态、签名计数（不受开关限制）\n");
         out.push_str("  GET  /rss                                         进程内存（不受开关限制）\n");
-        out.push_str("  鉴权：设了 RT_TOKEN 就得带头 X-Token: <值> 或 ?token=<值>\n");
+        out.push_str("  鉴权：设了 RT_TOKEN 就得带头 X-Token: <值> 或 ?token=<值>；不给 token 时同机任意进程都能用你的账号\n");
         out.push_str("\n环境变量：RT_HOME(默认~) RT_DEVLINK=0|1 RT_LISTEN=127.0.0.1:8399 RT_API=0|1 RT_TOKEN=.. \n");
         out.push_str("          RT_DOMAINS=<bdms-sdk.js/entry.js 目录> RT_CA_FILE=<自签根证书 pem，冒号分隔>\n");
         out.push_str("          RT_IMGCACHE=</img 缓存目录> RT_INSTALL_CK / RT_INSTALL_ID / RT_INSTALL_SKIP_CLOUD…\n");
