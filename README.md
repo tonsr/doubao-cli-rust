@@ -222,6 +222,8 @@ curl -L -o rt-poc-sign \
 chmod +x rt-poc-sign
 ```
 
+> 这些预编译产物**不含真实签名 JS**（第三方产物不入库），只能做设备保活 + 本机工具；要 `POST /send` 发消息，得自己把 `bdms-sdk.js`、`entry.js` 放进 `assets/` 重编，否则 `/sign` 会报 `__signReq missing`。
+
 ## 平台支持
 
 | 目标 | 编译方式 | 说明 |
@@ -259,6 +261,8 @@ docker logs -f rt-poc        # 看到 "WS 已连接" 就成了
 | `remove-device` 报 `710010202 current computer cannot be removed` | 目标就是本机，换一台设备视角发起 |
 | `remove-device` 报 `710010202 pc_uuid does not match` | 别传 pc_uuid（本工具默认不传） |
 | `invalid peer certificate: UnknownIssuer` | 出口有 TLS 中间人网关（如 `alb-outbound-gateway CA`），设 `RT_CA_FILE=/etc/ssl/certs/ca-certificates.crt` 或网关根证书 |
+| `/sign`、`/send` 报 `{"ok":false,"stage":"sign","err":"init: __signReq missing"}` | 当前构建里的签名 JS 是占位文件：把真实 `bdms-sdk.js`、`entry.js` 放进 `assets/` 后重编（`touch build.rs` 或 `cargo clean -p rt-poc` 强制重跑 build script），`/sign` 才会真的产出 `a_bogus` |
+| `/send` 返回 `detail` 里含 `"type":"verify"` | 签名没问题，是账号/设备被风控要求人机验证；先在官方客户端把这台设备的验证过掉，或换一份 cookie 再试 |
 
 ## 目录结构
 
