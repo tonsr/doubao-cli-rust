@@ -25,6 +25,7 @@ pub mod devlink;
 pub mod pbbp2;
 pub mod platform;
 #[cfg(feature = "sign")]
+pub mod qrterm;
 pub mod shutdown;
 pub mod script;
 pub mod svc;

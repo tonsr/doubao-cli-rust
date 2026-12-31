@@ -1871,11 +1871,43 @@ fn do_install(tx: Sender<Job>, force: bool) -> i32 {
             .filter(|s| s.len() >= 100);
         match local {
             None => {
-                eprintln!("[install] 本机既没有 ck 也没有 cookie，无法自举。三种入口：");
-                eprintln!("[install]   a) 扫码：<exe> --login 之后再跑 --install");
-                eprintln!("[install]   b) 给 cookie：RT_INSTALL_COOKIE='a=1; b=2' 或 RT_COOKIE_FILE=/path/cookies.json");
-                eprintln!("[install]   c) 从已有机器把 devlink/ck.txt 拷过来");
-                return 2;
+                if env_flag("RT_INSTALL_NO_LOGIN") {
+                    eprintln!("[install] 没有 ck 也没有 cookie（RT_INSTALL_NO_LOGIN=1 已禁用扫码）：");
+                    eprintln!("[install]   RT_INSTALL_COOKIE='a=1; b=2' / RT_COOKIE_FILE=/path/cookies.json / 拷 devlink/ck.txt");
+                    return 2;
+                }
+                // 没凭证：直接把二维码打到控制台，用户扫完接着装
+                println!("[install] 本机没有 ck / cookie → 先扫码登录，扫完自动继续安装");
+                let rc = login_run();
+                if rc != 0 {
+                    eprintln!("[install] 登录失败 rc={rc}（码 2~3 分钟过期，重跑 --install 会重新出码）");
+                    return 4;
+                }
+                match svc::cookie_header() {
+                    Ok(s) if s.trim().len() >= 100 => {
+                        let c0 = s.trim().to_string();
+                        println!("[install] 登录成功，cookie {} 字节，继续", c0.len());
+                        if env_flag("RT_INSTALL_SKIP_CLOUD") {
+                            ck = c0;
+                        } else {
+                            match ask_cloud_ck(&tx, &pcu, &id, &name, &c0) {
+                                Ok((k, q)) => {
+                                    ck = k;
+                                    cloud_apiq = q;
+                                    println!("[install] 云电脑已回传 ck（{} 字节）", ck.len());
+                                }
+                                Err(e) => {
+                                    eprintln!("[install] 云电脑产 ck 失败：{e}；回落直接用刚登录的 cookie 当 ck");
+                                    ck = c0;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        eprintln!("[install] 扫码流程跑完但没读到 cookie，检查 RT_COOKIE_FILE 指向");
+                        return 5;
+                    }
+                }
             }
             Some(c0) => {
                 if env_flag("RT_INSTALL_SKIP_CLOUD") {
@@ -2109,6 +2141,11 @@ fn login_run() -> i32 {
             eprintln!("[login] 写二维码失败：{e}");
         } else {
             println!("[login] 二维码已保存 {} （{}B）", png, bytes.len());
+            // 设备上看不到图片，直接把码打成终端字符画
+            match rtpoc::qrterm::art_from_png(&bytes) {
+                Ok(a) => println!("[login] 用手机扫下面这个码（终端字符画，深/浅底都能试）：\n{a}"),
+                Err(e) => println!("[login] 终端画码失败：{e}（用下面的链接）"),
+            }
         }
     } else {
         println!("[login] 未拿到内联二维码，用下面的链接扫");
@@ -2346,6 +2383,41 @@ fn main() {
         let state: Shared = Arc::new(Mutex::new(Stats::default()));
         let tx = spawn_js(state);
         std::process::exit(do_install(tx, force));
+    }
+    if matches!(a.get(1).map(|s| s.as_str()), Some("qr")) {
+        let path = a
+            .get(2)
+            .cloned()
+            .unwrap_or_else(|| format!("{}/qr.png", platform::paths().dir));
+        let r = std::fs::read(&path)
+            .map_err(|e| format!("读 {path}: {e}"))
+            .and_then(|d| rtpoc::qrterm::decode_png(&d))
+            .and_then(|img| {
+                if std::env::var("RT_QR_DEBUG").is_ok() {
+                    let mn = img.gray.iter().copied().min().unwrap_or(0);
+                    let mx = img.gray.iter().copied().max().unwrap_or(0);
+                    let dk = img.gray.iter().filter(|&&v| v < 128).count();
+                    eprintln!(
+                        "[qr] {}x{} min={mn} max={mx} dark<128={dk} ({:.1}%)",
+                        img.w,
+                        img.h,
+                        dk as f64 * 100.0 / (img.w * img.h) as f64
+                    );
+                    let n = 12.min(img.gray.len());
+                    eprintln!("[qr] row0[..{n}]={:?}", &img.gray[..n]);
+                }
+                rtpoc::qrterm::to_art(&img)
+            });
+        match r {
+            Ok(a) => {
+                println!("{a}");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("[qr] {e}");
+                std::process::exit(1);
+            }
+        }
     }
     if let Some(sub) = a.get(1).map(|s| s.as_str()) {
         let on = matches!(a.get(2).map(|s| s.as_str()), Some("on") | Some("1") | Some("true"));
