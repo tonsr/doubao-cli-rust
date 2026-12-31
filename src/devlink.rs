@@ -2384,6 +2384,28 @@ pub fn fetch_devices_raw() -> Result<Value, String> {
     Err(last)
 }
 
+/// 设备表原文（先 v2 后 v1），CLI 与 8399 的 /devices 共用。
+pub fn fetch_devices_raw() -> Result<Value, String> {
+    dev_setup_for_cli();
+    let c = ctx();
+    let pq = apiq_with_dev(dev());
+    let mut last = String::new();
+    for path in [
+        "/alice/dispatch/all_devices_v2",
+        "/alice/dispatch/all_devices",
+    ] {
+        let url = format!("{path}?{pq}&include_self=true&aggregate_by_pc_uuid=false&device_classes=2");
+        match wss::https_get(API_HOST, &url, &c.ck, &c.ua, 25) {
+            Ok(txt) => match serde_json::from_str::<Value>(txt.trim()) {
+                Ok(v) => return Ok(v),
+                Err(e) => last = format!("{path} non-json: {e}"),
+            },
+            Err(e) => last = format!("{path} ERR {e}"),
+        }
+    }
+    Err(last)
+}
+
 /// rt-poc devices：GET 全部设备表并打印（不启动 WS，不常驻）
 pub fn print_devices(json_mode: bool) {
     dev_setup_for_cli();
