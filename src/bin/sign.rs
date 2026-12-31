@@ -1573,33 +1573,48 @@ fn warn_home(d: &std::path::Path) -> String {
 // 官方 CLI，把 device_id / pc_uuid / device_name 以固定标记回传；本机解析后落盘，
 // 再把自己拉起来上线。
 
-const INSTALL_PROMPT: &str = "\
-【rt-poc 装机任务｜只做代注册，别做别的】
+// 提示词必须通用：不得写死任何私有 IP / 容器名 / HOME。
+// 注册机坐标由调用方用环境变量 RT_INSTALL_REGISTRAR 注入（自由文本）；
+// 不给也让云电脑自己找它能访问的、已登录的官方 CLI，找不到就回 RT_FAIL。
 
-你在云电脑上，有 Bash。任务：为远端一台新机器代注册一个豆包执行器 device_id。
-
-注册机坐标（固定，按这个走，不要另装 CLI、不要重新扫码）：
-- 注册机 192.168.1.41（老登，Armbian），root 用户
-- 官方 CLI 跑在 podman 容器 dbcli 里：podman exec dbcli bash
-- 注册机 HOME=/media/storage/doubao-cli-arm64/home/mh30
-- cookie 已在该 HOME 的 .local/share/doubao_cli 下，直接用
-
-步骤：
-1) 生成新 pc_uuid：uuid4 去掉连字符，32 位小写 hex
-2) 删除 $HOME/.local/share/doubao_cli/aha_net/ttnet/tt_net_config.config
-3) 串行启动官方 doubao-cli（一次只跑一个），等 device_register 完成
-4) 从 $HOME/.local/share/doubao_cli/aha_net/ttnet/tt_net_config.config 读出
-   device_id（该文件 80 字节，形如 device_id&#*<id>@$*tnc_etag&#*<etag>@$*）
-5) 同一台注册机两次注册间隔至少 120 秒；禁止同一 device_id 多实例并发
-
-硬性输出要求：只输出下面三行，无解释、无 markdown、无代码块：
-RT_DEVICE_ID=<device_id>
-RT_PC_UUID=<pc_uuid>
-RT_DEV_NAME=<机器名，例如 rt-poc-53c>
-
-任一步失败，只输出一行：RT_FAIL=<原因>
-若无法访问注册机，只输出：RT_FAIL=no-registrar
-";
+fn install_prompt() -> String {
+    let reg = std::env::var("RT_INSTALL_REGISTRAR")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let head = if reg.is_empty() {
+        "注册机：用你自己就能访问、并且已经登录过官方 doubao-cli 的环境（本机优先）。\
+         \n不要新装 CLI、不要重新扫码；找不到可用注册机就直接输出 RT_FAIL=no-registrar。"
+            .to_string()
+    } else {
+        format!("注册机（调用方指定，严格按这个走）：\n{reg}")
+    };
+    let v: Vec<String> = vec![
+        "【rt-poc 装机任务｜只做代注册，别做别的】".into(),
+        "".into(),
+        "你在云电脑上，有 Bash。任务：为远端一台新机器代注册一个豆包执行器 device_id。".into(),
+        "".into(),
+        head,
+        "".into(),
+        "步骤：".into(),
+        "1) 生成新 pc_uuid：uuid4 去掉连字符，32 位小写 hex".into(),
+        "2) 删除注册机 $HOME/.local/share/doubao_cli/aha_net/ttnet/tt_net_config.config".into(),
+        "3) 串行启动官方 doubao-cli（一次只跑一个），等 device_register 完成".into(),
+        "4) 从 $HOME/.local/share/doubao_cli/aha_net/ttnet/tt_net_config.config 读出 device_id".into(),
+        "   （该文件 80 字节左右，形如 device_id&#*<id>@$*tnc_etag&#*<etag>@$*）".into(),
+        "5) 同一注册机两次注册间隔 ≥120 秒；禁止同一 device_id 多实例并发".into(),
+        "".into(),
+        "硬性输出要求：只输出下面三行，无解释、无 markdown、无代码块：".into(),
+        "RT_DEVICE_ID=<device_id>".into(),
+        "RT_PC_UUID=<pc_uuid>".into(),
+        "RT_DEV_NAME=<机器名，两台字，字母数字连字符>".into(),
+        "".into(),
+        "任一步失败，只输出一行：RT_FAIL=<原因>".into(),
+        "注册机上没有登录态：RT_FAIL=need-login".into(),
+        "访问不到任何注册机：RT_FAIL=no-registrar".into(),
+    ];
+    v.join("\n")
+}
 
 /// 从回复正文里抓 "KEY=值"（允许被 markdown 包裹）
 fn pick(t: &str, key: &str) -> Option<String> {
@@ -1678,7 +1693,10 @@ fn do_install(tx: Sender<Job>, force: bool) -> i32 {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(600);
     println!("[install] 新建会话，交给云电脑代注册（最长等 {tmo}s）…");
-    let res = match send_text(&tx, INSTALL_PROMPT, tmo) {
+    if std::env::var("RT_INSTALL_REGISTRAR").map(|v| v.trim().is_empty()).unwrap_or(true) {
+        println!("[install] 未设置 RT_INSTALL_REGISTRAR：让云电脑自己找可用的已登录 CLI");
+    }
+    let res = match send_text(&tx, &install_prompt(), tmo) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("[install] 发送失败：{e}");
