@@ -166,17 +166,21 @@ rt-poc-sign dispatch rt-poc-256145 200 '{}'    # Win-rt -> code=0
 
 `ok:true` + `resp.code=0` = 云端已投递给目标设备；`resp.data.error_code` 是对端回执错误码。
 
-### 300（选设备发消息）还没做完
+### “选设备发消息”到底走哪条：6001/6002，不是 300
 
-300 是双向的，缺一块就用不了：
+实测（手机端把设备选成 rt-poc 机器后发一句话，`.41` 的 devlink 日志）：
 
-- 发送侧：`send --devicename <名字>` 要把 `{completion_request:{version:"1", chat_query_uplink_body:{...}}}`
-  用 `send_command` 下发，对端用自己的 cookie 跑完回 `301`。
-- 接收侧：rt-poc 目前只处理 200/6001-6005，**收到 300 会当未知命令静默丢弃** ——
-  所以在网页端把设备选成 rt-poc 机器再发消息，它不会动。要补：收 300 → 本地拿
-  `chat_query_uplink_body` 跑 `/chat/completion` → 回 `301`（带 `conversation_id / local_msg_id /
-  completion_ready / sandbox_id / reply_unique_key`）。
-- `version` 必须是字符串 `"1"`，否则对端回 `INCOMPATIBLE_COMPLETION_VERSION=2`。
+```
+=== CMD command=200  ...
+=== CMD command=6001 cid=multienv:...   # init_agent_env
+=== CMD command=6002 cid=...            # tool_call  ← 工具就在这台机器上跑
+```
+
+也就是说客户端选设备 = 建一个账号级会话，然后**把工具调用通过 6001/6002 派给那台设备**。
+`300 COMPLETION_REQUEST` 是另一件事：两台设备之间互相转发**整条会话请求**
+（`body.completion_request = {version:"1", chat_query_uplink_body:{...}}`），让对端用自己的 cookie
+把一句话从头跑到尾，再回 `301`。rt-poc 目前不处理 300（日志里 `[未知 cmd=300]` 会把整段报文落盘），
+一般场景用不到。
 
 ## HTTP API（默认 `127.0.0.1:8399`）
 

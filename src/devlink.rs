@@ -1770,6 +1770,12 @@ fn handle_dispatch(frame: &pbbp2::Frame) {
         return;
     }
     if key.is_empty() {
+        // 未知 / 暂不支持的 command（300 COMPLETION_REQUEST 就落这里）：
+        // 留完整报文，便于按真实字段对接"选设备发消息"。
+        log(&format!(
+            "    [未知 cmd={cmd}] cid={cid} payload={}",
+            txt.chars().take(6000).collect::<String>()
+        ));
         return;
     }
     let node = pl
