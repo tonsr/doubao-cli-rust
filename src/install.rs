@@ -44,15 +44,19 @@ pub fn env_flag(k: &str) -> bool {
 
 /// 16 位数字 device_id（纳秒时间戳前 16 位，实践上不冲突）
 pub fn rand_id16() -> String {
+    // 12 位时间纳秒 + 4 位随机尾，避免同纳秒内重复
     let n = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let mut t: String = n.to_string().chars().take(16).collect();
-    while t.len() < 16 {
+    let mut t: String = n.to_string().chars().take(12).collect();
+    while t.len() < 12 {
         t.push('0');
     }
-    t
+    for b in rand_bytes(4) {
+        t.push((b'0' + (b % 10)) as char);
+    }
+    t.chars().take(16).collect()
 }
 
 /// 32 位小写 hex pc_uuid
@@ -465,13 +469,49 @@ const LOGIN_NEXT: &str = "https%3A%2F%2Fwww.doubao.com%2Fchat%2F";
 const LOGIN_SERVICE: &str = "https%3A%2F%2Fwww.doubao.com";
 const LOGIN_BASE: &str = "https://www.doubao.com/passport/web";
 
-pub fn rand_alnum(n: usize) -> String {
-    const T: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+const ALNUM: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+/// 取 n 个随机字节。优先 /dev/urandom；没有（Windows）就用时间+pid+地址做种子的 xorshift，
+/// 不能退化成全 0 —— 否则 fp 会变成 verify_aaaa... 这种一眼假的值。
+fn rand_bytes(n: usize) -> Vec<u8> {
     let mut b = vec![0u8; n];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut b);
+        if f.read_exact(&mut b).is_ok() {
+            return b;
+        }
     }
-    b.iter().map(|x| T[(*x as usize) % T.len()] as char).collect()
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = t
+        ^ ((std::process::id() as u64) << 32)
+        ^ ((&b as *const Vec<u8> as u64).rotate_left(23))
+        ^ 0x9E37_79B9_7F4A_7C15;
+    for v in b.iter_mut() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *v = (x >> 33) as u8;
+    }
+    b
+}
+
+pub fn rand_alnum(n: usize) -> String {
+    rand_bytes(n)
+        .iter()
+        .map(|x| ALNUM[(*x as usize) % ALNUM.len()] as char)
+        .collect()
+}
+
+/// 浏览器 s_v_web_id 的真实形状：7 段，段长 6/8/8/4/4/4/12，用 `_` 连接，总 52 字符。
+/// 之前只生成 `verify_` + 24 位无分段，长度和形状都跟真值不一样。
+fn rand_fp_body() -> String {
+    [6usize, 8, 8, 4, 4, 4, 12]
+        .iter()
+        .map(|&n| rand_alnum(n))
+        .collect::<Vec<_>>()
+        .join("_")
 }
 
 /// curl -i：返回 (汇总响应头, body)
@@ -502,7 +542,7 @@ pub fn http_get_full(url: &str, cookie: Option<&str>, timeout: u64) -> Result<(S
 pub fn login_run() -> i32 {
     let p = platform::paths();
     let _ = std::fs::create_dir_all(p.dir);
-    let fp = format!("verify_{}", rand_alnum(24));
+    let fp = format!("verify_{}", rand_fp_body());
 
     // 1) 取二维码
     let url = format!(
@@ -551,6 +591,7 @@ pub fn login_run() -> i32 {
         d.get("qrcode_index_url").and_then(|x| x.as_str()).unwrap_or("")
     );
     println!("[login] fp(s_v_web_id)={fp}");
+    println!("[login] （fp 是本机新生成的浏览器设备指纹，会写进 cookie 与 apiq，必须与 query 一致才能过 shark_admin；不是服务端发的）");
     println!("[login] 等待扫码…（用手机抖音 App 扫，别关进程）");
 
     // 2) 轮询

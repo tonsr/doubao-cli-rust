@@ -142,7 +142,7 @@ jobs:
           {
             echo "### rt-poc ${TAG}"
             echo
-            echo "只发一个文件：\`rt-poc-${TAG}.tar.gz\`，各平台二进制都在包里 \`bin/\`。"
+            echo "两种下法：想只下自己平台就点下面列出的单文件；想一次全拿就下 \`rt-poc-${TAG}.tar.gz\`。"
             echo
             echo "| 包内文件 | 类型 | 字节 | sha256 |"
             echo "|---|---|---|---|"
@@ -169,18 +169,22 @@ jobs:
           } > NOTES.md
           cat NOTES.md
 
-      - name: 创建 / 更新 Release（只挂一个整包）
+      - name: 创建 / 更新 Release（整包 + 各平台单文件）
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -e
+          shopt -s nullglob
           FILE="rt-poc-${TAG}.tar.gz"
+          SINGLES=(dist/rt-poc-*)
+          echo "整包：$FILE"
+          echo "单文件：${SINGLES[*]}"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$FILE" --clobber
+            gh release upload "$TAG" "$FILE" "${SINGLES[@]}" --clobber
             gh release edit "$TAG" --notes-file NOTES.md
           else
-            gh release create "$TAG" "$FILE" --title "$TAG" --notes-file NOTES.md
+            gh release create "$TAG" "$FILE" "${SINGLES[@]}" --title "$TAG" --notes-file NOTES.md
           fi
           echo "--- 已上传资产 ---"
           gh release view "$TAG" --json assets -q '.assets[] | "\(.name)  \(.size)B"'

@@ -209,7 +209,12 @@ rt-poc-sign status       # device_id / api / exec / pid / listen / dir
 
 ### 下载（GitHub Release）
 
-每个 `v*` tag 推送后 CI（`.github/workflows/build.yml`）自动建 Release，**只挂一个整包**，不再按平台拆成一堆文件：
+每个 `v*` tag 推送后 CI（`.github/workflows/build.yml`）自动建 Release，**两个下法都有**：
+
+- 只想拿自己平台那一份 → 直接下对应的 `rt-poc-<平台>` 单文件（几百 KB ~ 2 MB）
+- 想一次全拿（或给多台异构机器部署）→ 下整包 `rt-poc-<tag>.tar.gz`，里面是同样的文件
+
+整包结构：
 
 ```
 rt-poc-<tag>/
@@ -224,10 +229,15 @@ rt-poc-<tag>/
 ```
 
 ```bash
-TAG=v1.3.9
+TAG=v1.4.2
+# 只下自己平台（按 uname -m 选）
+curl -L -O "https://github.com/tonsr/doubao-cli-rust/releases/download/$TAG/rt-poc-linux-aarch64"
+
+# 或者下整包，一次全拿
 curl -L -O "https://github.com/tonsr/doubao-cli-rust/releases/download/$TAG/rt-poc-$TAG.tar.gz"
 tar xzf "rt-poc-$TAG.tar.gz" && cd "rt-poc-$TAG"
-RT_HOME=/opt/rt-poc ./bin/rt-poc-sign --install   # 没 ck 时终端直接打印登录二维码
+
+RT_HOME=/opt/rt-poc ./rt-poc --install   # 没 ck 时终端直接打印登录二维码
 ```
 
 > `--install` / `--login` / `qr` 在 **`rt-poc*` 每一份里都有**（本体自带，不需要 QuickJS）。`rt-poc-sign*` 只是多了 HTTP API 与会话接口。
