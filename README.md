@@ -245,7 +245,8 @@ RT_HOME=/opt/rt-poc ./rt-poc --install   # 没 ck 时终端直接打印登录二
 
 > `--install` / `--login` / `qr` / `sessions` / `history` 在 **`rt-poc*` 每一份里都有**（纯 cookie + 终端渲染，不需要 QuickJS，Windows 也有）。`rt-poc-sign*` 多的是本地 HTTP API、`/sign`、`/send`、`api on|off`、`status`。
 
-> 预编译产物**已内嵌真实签名 JS**（构建机上存在、按合规要求不入库），下载即能 `POST /sign`、`POST /send`。从源码自己编时要先把 `bdms-sdk.js`、`entry.js` 放进 `assets/`，否则 build.rs 会写占位文件，`/sign` 报 `__signReq missing`。
+> **签名 JS 不再必须内嵌**：运行时优先读 `<RT_HOME>/domains/bdms-sdk.js` 与 `entry.js`（`RT_DOMAINS` 可覆盖），读不到才用编译期内嵌。所以预编译的 `rt-poc-sign*`（含 Windows 版）下载后把两个 js 丢进 `domains/` 就生效，`/sign`、`/send` 立刻可用，不用重编。
+> 想连内嵌一次到位：把文件放进 `assets/` 再 `cargo build --features sign`；`assets/` 缺席时 build.rs 写占位，`/sign` 报 `__signReq missing`，日志会打印"缺 bdms-sdk.js … 放到 <RT_HOME>/domains"。
 
 ## 平台支持
 

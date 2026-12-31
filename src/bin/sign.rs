@@ -14,8 +14,33 @@ use rtpoc::{
     asyncjob, bridge, devlink, imgup, pbbp2, platform, script, svc, wss, Job,
 };
 
-const SDK: &str = include_str!(concat!(env!("OUT_DIR"), "/bdms-sdk.js"));
-const ENTRY: &str = include_str!(concat!(env!("OUT_DIR"), "/entry.js"));
+// 编译期内嵌（构建机上有就到 assets/，没有就是占位）
+const SDK_EMBED: &str = include_str!(concat!(env!("OUT_DIR"), "/bdms-sdk.js"));
+const ENTRY_EMBED: &str = include_str!(concat!(env!("OUT_DIR"), "/entry.js"));
+
+/// 运行时优先读 `<RT_HOME>/domains/{bdms-sdk.js,entry.js}`（`RT_DOMAINS` 可覆盖），
+/// 读不到再退回编译期内嵌。这样二进制不必内嵌第三方 JS，丢文件即生效。
+fn load_js() -> (Vec<u8>, Vec<u8>) {
+    let dir = match std::env::var("RT_DOMAINS") {
+        Ok(v) if !v.trim().is_empty() => std::path::PathBuf::from(v),
+        _ => rtpoc::platform::home().join("domains"),
+    };
+    let read = |name: &str, embed: &str| -> Vec<u8> {
+        let p = dir.join(name);
+        if let Ok(b) = std::fs::read(&p) {
+            // 占位文件只有一行注释，长度过滤防止误用
+            if b.len() > 200 {
+                eprintln!("[js] 脚本来源 {}（{}B）", p.display(), b.len());
+                return b;
+            }
+        }
+        if embed.trim_start().starts_with("// placeholder") {
+            eprintln!("[js] 缺 {}，内嵌也是占位：把 bdms-sdk.js / entry.js 放到 {}", name, dir.display());
+        }
+        embed.as_bytes().to_vec()
+    };
+    (read("bdms-sdk.js", SDK_EMBED), read("entry.js", ENTRY_EMBED))
+}
 const IDLE_SECS: u64 = 60;
 const LISTEN_DEFAULT: &str = "127.0.0.1:8399";
 
@@ -89,13 +114,14 @@ fn spawn_js(state: Shared) -> Sender<Job> {
                 Ok(job) => {
                     if handle.is_none() {
                         let t0 = Instant::now();
+                        let (sdk, entry) = load_js();
                         let mut err: *mut std::os::raw::c_char = std::ptr::null_mut();
                         let q = unsafe {
                             qs_new(
-                                SDK.as_ptr() as *const _,
-                                SDK.len(),
-                                ENTRY.as_ptr() as *const _,
-                                ENTRY.len(),
+                                sdk.as_ptr() as *const _,
+                                sdk.len(),
+                                entry.as_ptr() as *const _,
+                                entry.len(),
 &mut err,
                             )
                         };
