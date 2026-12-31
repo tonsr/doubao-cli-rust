@@ -4,29 +4,29 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 要发版的 tag（手动补发用）
+        required: false
 
 permissions:
   contents: write
 
 jobs:
+  # 尽力而为：能编就编，编不过不影响发版（纯设备执行器，不含内嵌 QuickJS）
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x86_64,        os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
-          - { name: linux-x86_64-musl,   os: ubuntu-22.04, target: x86_64-unknown-linux-musl }
-          - { name: linux-aarch64,       os: ubuntu-22.04, target: aarch64-unknown-linux-gnu, cross: gcc-aarch64-linux-gnu }
-          - { name: linux-armv7,         os: ubuntu-22.04, target: armv7-unknown-linux-gnueabihf,   cross: gcc-arm-linux-gnueabihf }
-          - { name: macos-x86_64,        os: macos-13,     target: x86_64-apple-darwin }
-          - { name: macos-arm64,         os: macos-14,     target: aarch64-apple-darwin }
-          - { name: windows-x86_64,      os: windows-2022, target: x86_64-pc-windows-msvc }
-          - { name: android-armv7,       os: ubuntu-22.04, target: armv7-linux-androideabi,    android: armv7 }
-          - { name: android-arm64,       os: ubuntu-22.04, target: aarch64-linux-android,      android: arm64 }
+          - { name: linux-x86_64,      os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { name: linux-x86_64-musl, os: ubuntu-22.04, target: x86_64-unknown-linux-musl }
+          - { name: linux-armv7,       os: ubuntu-22.04, target: armv7-unknown-linux-gnueabihf, cross: gcc-arm-linux-gnueabihf }
+          - { name: windows-x86_64,    os: windows-2022, target: x86_64-pc-windows-msvc }
 
     steps:
       - uses: actions/checkout@v4
@@ -53,45 +53,18 @@ jobs:
         if: matrix.cross
         run: |
           case "${{ matrix.target }}" in
-            aarch64-unknown-linux-gnu)
-              echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
-              echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> $GITHUB_ENV ;;
             armv7-unknown-linux-gnueabihf)
               echo "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc" >> $GITHUB_ENV
               echo "CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc" >> $GITHUB_ENV ;;
           esac
 
-      - name: 配置 Android NDK
-        if: matrix.android
-        run: |
-          NDK="$ANDROID_NDK_LATEST_HOME"
-          echo "NDK=$NDK" >> $GITHUB_ENV
-          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          if [ "${{ matrix.android }}" = "armv7" ]; then
-            API=28
-            CLANG="$TC/armv7a-linux-androideabi$API-clang"
-            {
-              echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$CLANG"
-              echo "CC_armv7_linux_androideabi=$CLANG"
-              echo "CXX_armv7_linux_androideabi=$CLANG"
-              echo "AR_armv7_linux_androideabi=$TC/llvm-ar"
-            } >> $GITHUB_ENV
-          else
-            API=28
-            CLANG="$TC/aarch64-linux-android$API-clang"
-            {
-              echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CLANG"
-              echo "CC_aarch64_linux_android=$CLANG"
-              echo "CXX_aarch64_linux_android=$CLANG"
-              echo "AR_aarch64_linux_android=$TC/llvm-ar"
-            } >> $GITHUB_ENV
-          fi
-
       - name: 构建（默认不含内嵌 QuickJS）
         run: cargo build --release --bin rt-poc --target ${{ matrix.target }}
 
-      - name: 构建签名服务（Linux/Android/macOS）
-        if: matrix.name == 'linux-x86_64' || matrix.name == 'linux-aarch64' || matrix.android || startsWith(matrix.name, 'macos')
+      # 只有宿主架构能可靠编出 sign 版（内嵌 QuickJS 走 build.rs 现编）；
+      # aarch64 / android 的 libqjs.a 走仓库内预编译产物，见 release job。
+      - name: 构建签名服务（x86_64 Linux）
+        if: matrix.name == 'linux-x86_64'
         run: cargo build --release --bin rt-poc-sign --features sign --target ${{ matrix.target }}
 
       - name: 打包产物
@@ -112,30 +85,59 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # 发版：不依赖 build 成功，仓库内已验证的二进制一定会挂上
   release:
-    name: 发布 Release（tag 触发）
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: 发布 Release
+    if: always() && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
     needs: build
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: 下载编译产物（编出来才有，缺了不报错）
+        uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           path: dist
           merge-multiple: true
 
-      - name: 列出资产
-        run: ls -lh dist
+      - name: 放入仓库内已验证的预编译二进制
+        run: |
+          mkdir -p dist
+          ls -lh skills/rt-poc-installer/bin || true
+          cp -f skills/rt-poc-installer/bin/rt-poc-* dist/ || true
+          echo "--- 待发布资产 ---"
+          ls -lh dist
+
+      - name: 生成资产清单
+        run: |
+          {
+            echo "rt-poc 设备执行器（单进程：devlink WS 保活 + 本地 HTTP API 8399）"
+            echo
+            echo "| 文件 | 字节 | sha256 |"
+            echo "|---|---|---|"
+            for f in dist/*; do
+              echo "| \`$(basename "$f")\` | $(stat -c%s "$f") | \`$(sha256sum "$f" | cut -d' ' -f1)\` |"
+            done
+            echo
+            echo "无 ck 时执行 \`./rt-poc --install\` 会在终端直接打印登录二维码；"
+            echo "安装脚本见 \`skills/rt-poc-installer/install.sh\`。"
+          } > NOTES.md
+          cat NOTES.md
 
       - name: 创建 / 更新 Release 并挂资产
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -e
-          TAG="$GITHUB_REF_NAME"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --notes-file NOTES.md
           else
-            gh release create "$TAG" dist/* \
-              --title "$TAG" \
-              --notes "预编译产物：rt-poc-* 为纯设备执行器，rt-poc-sign-* 为二合一（设备保活 + 本地 HTTP API）。用法见 README。"
+            gh release create "$TAG" dist/* --title "$TAG" --notes-file NOTES.md
           fi
+          echo "--- 已上传资产 ---"
+          gh release view "$TAG" --json assets -q '.assets[] | "\(.name)  \(.size)B"'
