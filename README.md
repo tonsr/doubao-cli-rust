@@ -227,7 +227,7 @@ rt-poc-<tag>/
   bin/rt-poc-linux-x86_64-musl      纯执行器（静态）
   bin/rt-poc-linux-armv7            纯执行器（armv7 glibc）
   bin/rt-poc-windows-x86_64.exe     纯执行器（Windows msvc）
-  bin/rt-poc-sign-windows-x86_64.exe  带内嵌 QuickJS（Windows mingw 交叉编）
+  bin/rt-poc-sign-windows-x86_64.exe  带 QuickJS（Windows msvc，clang-cl 编）
   install.sh   README.md   SHA256SUMS
 ```
 
@@ -257,10 +257,10 @@ RT_HOME=/opt/rt-poc ./rt-poc --install   # 没 ck 时终端直接打印登录二
 | linux armv7 | `--target armv7-unknown-linux-musleabihf` | 需要 `gcc-arm-linux-gnueabihf` |
 | macOS x86_64 / arm64 | 原生 `cargo build` | 可用，`malloc_trim` 自动跳过 |
 | Windows x86_64 (msvc) | `cargo build --release --bin rt-poc` | 执行器 + `--install`/`--login`/`qr` + `sessions`/`history`；命令走 `cmd /C` |
-| Windows x86_64 (gnu) | `--target x86_64-pc-windows-gnu` + 见下 | 带内嵌 QuickJS 的 `rt-poc-sign.exe`：`apt install gcc-mingw-w64-x86-64`，`CC/AR=x86_64-w64-mingw32-*` 让 `build.rs` 重编 PE 版 `libqjs.a` |
+| Windows x86_64（sign 版） | msvc + `clang-cl` | `cargo build --release --bin rt-poc-sign --features sign`：`build.rs` 调 `qjs-build-clangcl.bat`（需要 VS2022 `vcvars64` + `clang-cl`）编出 `libqjs.lib`。产物与 msvc 本体同族，可正常跑；mingw 交叉编的 PE 版在本机会启动即 `0xC0000005`，已弃用 |
 | Android armv7 / arm64 | NDK clang 交叉编译 | 见 [`docs/build.md`](docs/build.md)，注意 bionic 的 `strerror(11)="Try again"` |
 
-CI（`.github/workflows/build.yml`）在每个 `v*` tag 上编 x86_64 gnu/musl、armv7 gnu、windows(msvc)、windows(gnu)、并带上仓库内已验证的 aarch64 / android-armv7 二合一，**Release 同时挂整包 `rt-poc-<tag>.tar.gz` 和每个平台的单文件**，按需取其一。
+CI（`.github/workflows/build.yml`）在每个 `v*` tag 上编 x86_64 gnu/musl、armv7 gnu、windows(msvc，含 sign 版)、并带上仓库内已验证的 aarch64 / android-armv7 二合一，**Release 同时挂整包 `rt-poc-<tag>.tar.gz` 和每个平台的单文件**，按需取其一。
 
 ## 容器化
 

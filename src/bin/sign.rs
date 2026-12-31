@@ -1735,10 +1735,8 @@ fn on_shutdown(sig: i32) {
 }
 
 fn main() {
-    eprintln!("[boot] 0 main 进入");
     std::panic::set_hook(Box::new(|i| eprintln!("[panic] {i}")));
     install_signals();
-    eprintln!("[boot] 1 signals ok");
     // 控制口令（一次性执行后退出）：api on|off、exec on|off、status
     let a: Vec<String> = std::env::args().collect();
     if matches!(a.get(1).map(|s| s.as_str()), Some("login") | Some("--login")) {
@@ -1863,12 +1861,9 @@ fn main() {
             std::thread::sleep(Duration::from_secs(3600));
         }
     }
-    eprintln!("[boot] 2 api_off=false, 准备 spawn_js");
     let state: Shared = Arc::new(Mutex::new(Stats::default()));
     let tx = spawn_js(state.clone());
-    eprintln!("[boot] 3 spawn_js ok");
     let hub = asyncjob::Hub::new();
-    eprintln!("[boot] 4 hub ok");
     let inj: Arc<Mutex<(u64, String)>> = Arc::new(Mutex::new((0, String::new())));
     if std::env::var("RT_TTS").map(|v| v == "1" || v == "true").unwrap_or(false) {
         script::start();
@@ -1877,7 +1872,6 @@ fn main() {
         bridge::start();
     }
     let listen = std::env::var("RT_LISTEN").unwrap_or_else(|_| LISTEN_DEFAULT.to_string());
-    eprintln!("[boot] 5 bind {listen}");
     let listener = match TcpListener::bind(&listen) {
         Ok(l) => l,
         Err(e) => {
