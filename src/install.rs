@@ -77,9 +77,15 @@ pub fn rand_hex32() -> String {
 }
 
 /// devlink 用的握手参数模板（device_id 会被 apiq_with_dev 自动替换）
+/// `os` / `os_version` / `os_arch` 取运行机真实值，不写死某一台机器（Windows 上跑就不能报 linux/aarch64）。
 pub fn default_apiq(id: &str) -> String {
+    let (_, os_ver) = platform::os_info();
+    let os_ver = if os_ver.is_empty() { "unknown".to_string() } else { os_ver };
     format!(
-        "device_platform=web&os=linux&os_version=6.12.120&os_arch=aarch64&doubao_device_platform=desktop&aid=1072024&real_aid=1072024&pkg_type=inhouse_version&device_id={id}&pc_version=2.42.1&doubao_pc_version=2.42.1&region=CN&sys_region=CN&samantha_web=1&web_platform=desktop&version_code=20800&language=zh&use-olympus-account=1&runtime=web&runtime_version=3.51.0&client_platform=pc_client&chromium_version=147.0.7727.149&fp=verify_{id}"
+        "device_platform=web&os={}&os_version={}&os_arch={}&doubao_device_platform=desktop&aid=1072024&real_aid=1072024&pkg_type=inhouse_version&device_id={id}&pc_version=2.42.1&doubao_pc_version=2.42.1&region=CN&sys_region=CN&samantha_web=1&web_platform=desktop&version_code=20800&language=zh&use-olympus-account=1&runtime=web&runtime_version=3.51.0&client_platform=pc_client&chromium_version=147.0.7727.149&fp=verify_{id}",
+        platform::os_tag(),
+        os_ver,
+        platform::arch_tag(),
     )
 }
 

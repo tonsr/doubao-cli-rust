@@ -198,19 +198,52 @@ fn api(path: &str, body: &Value, timeout: u64) -> Value {
     }
 }
 
+/// 组装握手/上报 query：`device_id`、`fp` 按当前设备身份替换；
+/// `os` / `os_version` / `os_arch` 一律用运行机真实值覆盖（apiq.txt 里可能是别的机器抄来的），
+/// 模板缺这几项时补在末尾，保证 query 与 `report_device` 报的口径一致。
 fn apiq_with_dev(d: &str) -> String {
     let q = &ctx().apiq;
+    let os_tag = platform::os_tag();
+    let os_ver = platform::os_info().1;
+    let os_ver = if os_ver.is_empty() { "unknown".to_string() } else { os_ver };
+    let arch = platform::arch_tag();
     let mut out: Vec<String> = Vec::new();
+    let (mut has_os, mut has_ver, mut has_arch) = (false, false, false);
     for part in q.split('&') {
+        if part.is_empty() {
+            continue;
+        }
         if part.starts_with("device_id=") {
             out.push(format!("device_id={d}"));
         } else if part.starts_with("fp=verify_") {
             out.push(format!("fp=verify_{d}"));
+        } else if part.starts_with("os_version=") {
+            out.push(format!("os_version={os_ver}"));
+            has_ver = true;
+        } else if part.starts_with("os_arch=") {
+            out.push(format!("os_arch={arch}"));
+            has_arch = true;
+        } else if part.starts_with("os=") {
+            out.push(format!("os={os_tag}"));
+            has_os = true;
         } else {
             out.push(part.to_string());
         }
     }
-    out.join("&")
+    if !has_os {
+        out.push(format!("os={os_tag}"));
+    }
+    if !has_ver {
+        out.push(format!("os_version={os_ver}"));
+    }
+    if !has_arch {
+        out.push(format!("os_arch={arch}"));
+    }
+    let joined = out.join("&");
+    if std::env::var("RT_DEBUG_QUERY").ok().as_deref() == Some("1") {
+        log(&format!("=== query {joined}"));
+    }
+    joined
 }
 
 fn report_device(d: &str) -> Value {

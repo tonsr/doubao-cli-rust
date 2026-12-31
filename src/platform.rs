@@ -188,10 +188,9 @@ pub fn os_tag() -> &'static str {
     }
 }
 
-/// 默认 UA。官方是 `doubao-cli/2.42.1 (linux; aarch64)` 这种形状，按运行机实际平台生成。
-pub fn ua() -> String {
-    let os = os_tag();
-    let arch = if cfg!(target_arch = "arm") {
+/// 上报/UA 用的架构短名，取编译目标真实架构，官方取值是 `x86_64` / `aarch64` / `armv7`。
+pub fn arch_tag() -> &'static str {
+    if cfg!(target_arch = "arm") {
         "armv7"
     } else if cfg!(target_arch = "aarch64") {
         "aarch64"
@@ -201,8 +200,12 @@ pub fn ua() -> String {
         "x86"
     } else {
         std::env::consts::ARCH
-    };
-    format!("doubao-cli/2.42.1 ({os}; {arch})")
+    }
+}
+
+/// 默认 UA。官方是 `doubao-cli/2.42.1 (linux; aarch64)` 这种形状，按运行机实际平台生成。
+pub fn ua() -> String {
+    format!("doubao-cli/2.42.1 ({}; {})", os_tag(), arch_tag())
 }
 
 /// ---- 运行时开关（文件存在即生效，守护进程每次处理前现查，改完不用重启）----
