@@ -713,6 +713,57 @@ fn handle(
         return;
     }
 
+    if path.starts_with("/devices") {
+        let t = std::time::Instant::now();
+        let qs = path.split_once('?').map(|x| x.1).unwrap_or("");
+        let only_online = qs.split('&').any(|kv| kv == "online=1" || kv == "online=true");
+        match devlink::fetch_devices_raw() {
+            Ok(v) => {
+                let arr = v
+                    .pointer("/data/devices")
+                    .and_then(|x| x.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut out: Vec<Value> = Vec::new();
+                let mut online = 0usize;
+                for d in &arr {
+                    let g = |k: &str| d.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let b = |k: &str| d.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+                    let on = b("is_online");
+                    if on {
+                        online += 1;
+                    }
+                    if only_online && !on {
+                        continue;
+                    }
+                    out.push(json!({
+                        "device_id": g("device_id"),
+                        "device_name": g("device_name"),
+                        "is_online": on,
+                        "enable_control": b("enable_control"),
+                        "authorized": b("authorized"),
+                        "device_type": g("device_type"),
+                        "os_name": g("os_name"),
+                        "os_version": g("os_version"),
+                        "pc_version": g("pc_version"),
+                    }));
+                }
+                respond(
+                    &mut stream,
+                    "200 OK",
+                    &json!({"ok": true, "count": out.len(), "online": online, "devices": out,
+                            "ms": t.elapsed().as_millis() as u64}),
+                );
+            }
+            Err(e) => respond(
+                &mut stream,
+                "502 Bad Gateway",
+                &json!({"ok": false, "err": e, "hint": "检查 devlink/ck.txt 与 apiq.txt"}),
+            ),
+        }
+        return;
+    }
+
     if path.starts_with("/sessions") {
         let t = std::time::Instant::now();
         let qs = path.split_once('?').map(|x| x.1).unwrap_or("");
@@ -1358,6 +1409,47 @@ Cache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
             respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": "missing text/images"}));
             return;
         }
+        // 指定了目标设备就走 300 派活：本机只当控制端，对端用自己的 cookie 跑完整一轮
+        let dtarget = ["device_name", "devicename", "device_id", "device"]
+            .iter()
+            .find_map(|k| req.get(*k).and_then(|x| x.as_str()).map(|s| s.trim().to_string()))
+            .unwrap_or_default();
+        if !dtarget.is_empty() {
+            if !imgs.is_empty() {
+                respond(&mut stream, "400 Bad Request",
+                    &json!({"ok": false, "stage": "dispatch", "err": "派活暂不支持图片"}));
+                return;
+            }
+            let mut dconv = req.get("conversation_id").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let mut dtitle = String::new();
+            if dconv.is_empty() {
+                let sn = req.get("session_name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                if !sn.is_empty() {
+                    match devlink::resolve_session_by_name(&sn) {
+                        Some((cid, title)) => { dconv = cid; dtitle = title; }
+                        None => {
+                            respond(&mut stream, "404 Not Found",
+                                &json!({"ok": false, "stage": "session", "err": format!("会话名 {sn} 没找到")}));
+                            return;
+                        }
+                    }
+                }
+                // 两个都没给：dconv 留空，对端按 need_create_conversation 新建会话
+            }
+            let mut v = devlink::send_completion(&dtarget, &dconv, &text);
+            if let Some(o) = v.as_object_mut() {
+                o.insert("new_session".into(), json!(dconv.is_empty()));
+                o.insert("device".into(), json!(dtarget));
+                o.insert("conversation_id".into(), json!(dconv));
+                if !dtitle.is_empty() {
+                    o.insert("session_title".into(), json!(dtitle));
+                }
+                o.insert("mode".into(), json!("dispatch300"));
+            }
+            respond(&mut stream, "200 OK", &v);
+            return;
+        }
+
         let conv = req.get("conversation_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
         let tmo = req.get("timeout").and_then(|x| x.as_u64()).unwrap_or(150);
         let (b, _mid) = svc::body_of_imgs(&conv, &text, &imgs);
