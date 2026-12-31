@@ -36,8 +36,7 @@
 ## 快速开始
 
 ```bash
-# 0) 不想自己编就从 Release 下载（见「一个进程，两种 bin target」里的下载表）
-#    rt-poc-sign-linux-aarch64 / rt-poc-sign-linux-armv7 / rt-poc-sign-linux-x86_64
+# 0) 不想自己编就从 Release 下那个整包 rt-poc-<tag>.tar.gz（见「下载」小节）
 
 # 1) 准备凭证目录（从一台已经用官方 CLI 登录过的机器上取，见 docs/device-id.md）
 mkdir -p ~/devlink
@@ -210,31 +209,28 @@ rt-poc-sign status       # device_id / api / exec / pid / listen / dir
 
 ### 下载（GitHub Release）
 
-每个 `v*` tag 推送后，CI（`.github/workflows/build.yml`）自动编译并建 Release，挂全部产物：
+每个 `v*` tag 推送后 CI（`.github/workflows/build.yml`）自动建 Release，**只挂一个整包**，不再按平台拆成一堆文件：
 
-| 文件 | 平台 | 说明 |
-|---|---|---|
-| `rt-poc-sign-linux-aarch64` | Linux arm64（Armbian 老登 .41 等） | 二合一 glibc |
-| `rt-poc-sign-linux-x86_64` | x86_64 Linux / 云主机 | 二合一 glibc |
-| `rt-poc-sign-android-armv7` | Android armv7（E900V22C 这类 TV 盒子） | 二合一 bionic |
-| `rt-poc-sign-android-arm64` | Android arm64 | 二合一 bionic |
-| `rt-poc-sign-macos-*` | macOS x86_64 / arm64 | 二合一 |
-| `rt-poc-<platform>` | 全平台 | 纯设备执行器（不含 HTTP API / QuickJS） |
-
-```bash
-# 以 arm64 二合一版本为例
-curl -L -o rt-poc-sign \
-  https://github.com/tonsr/doubao-cli-rust/releases/latest/download/rt-poc-sign-linux-aarch64
-chmod +x rt-poc-sign
+```
+rt-poc-<tag>/
+  bin/rt-poc-linux-aarch64          二合一（aarch64 Linux，如 Armbian）
+  bin/rt-poc-android-armv7          二合一（Android armv7，TV 盒子）
+  bin/rt-poc-sign-linux-x86_64      二合一（x86_64 Linux / 云主机）
+  bin/rt-poc-linux-x86_64           纯执行器
+  bin/rt-poc-linux-x86_64-musl      纯执行器（静态）
+  bin/rt-poc-linux-armv7            纯执行器（armv7 glibc）
+  bin/rt-poc-windows-x86_64.exe     纯执行器（Windows 编不出内嵌 QuickJS）
+  install.sh   README.md   SHA256SUMS
 ```
 
-Release 尚未生成或在排队时，可直接从仓库内取（已入库的 arm64 / armv7 / x86_64 三平台产物）：
-
 ```bash
-curl -L -o rt-poc-sign \
-  https://github.com/tonsr/doubao-cli-rust/raw/main/dist/v1.3.5/rt-poc-sign-linux-aarch64
-chmod +x rt-poc-sign
+TAG=v1.3.9
+curl -L -O "https://github.com/tonsr/doubao-cli-rust/releases/download/$TAG/rt-poc-$TAG.tar.gz"
+tar xzf "rt-poc-$TAG.tar.gz" && cd "rt-poc-$TAG"
+RT_HOME=/opt/rt-poc ./bin/rt-poc-sign --install   # 没 ck 时终端直接打印登录二维码
 ```
+
+> `--install` / `--login` / `qr` **只在二合一那份里有**：文件名带 `sign` 的，以及 `rt-poc-linux-aarch64`、`rt-poc-android-armv7`（这两份内容就是二合一，只是命名沿用了安装器约定）。纯执行器跑这三个会明确报"该子命令属于签名服务程序"。
 
 > 预编译产物**已内嵌真实签名 JS**（构建机上存在、按合规要求不入库），下载即能 `POST /sign`、`POST /send`。从源码自己编时要先把 `bdms-sdk.js`、`entry.js` 放进 `assets/`，否则 build.rs 会写占位文件，`/sign` 报 `__signReq missing`。
 
@@ -249,7 +245,7 @@ chmod +x rt-poc-sign
 | Windows x86_64 | `cargo build --release --bin rt-poc` | 只支持执行器；命令走 `cmd /C`；`sh`/`curl` 类辅助功能不可用 |
 | Android armv7 / arm64 | NDK clang 交叉编译 | 见 [`docs/build.md`](docs/build.md)，注意 bionic 的 `strerror(11)="Try again"` |
 
-全部平台的构建在 CI 里跑（`.github/workflows/build.yml`），产物是 `rt-poc-<platform>`。
+CI（`.github/workflows/build.yml`）在每个 `v*` tag 上只做两件事：编得动的平台编出 `rt-poc-*`（x86_64 gnu/musl、armv7 gnu、windows），然后把**仓库内已验证的 aarch64 / android-armv7 二合一**一起打进同一个 `rt-poc-<tag>.tar.gz`。所以发布只有这一个文件，架构不再拆开。
 
 ## 容器化
 

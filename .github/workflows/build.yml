@@ -111,39 +111,76 @@ jobs:
           echo "--- 待发布资产 ---"
           ls -lh dist
 
-      - name: 生成资产清单
+      - name: 组装单一完整包
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
+          set -e
           shopt -s nullglob
-          FILES=(dist/rt-poc-*)
-          [ ${#FILES[@]} -gt 0 ] || { echo "dist 里没有 rt-poc-* 资产"; exit 1; }
+          PKG="rt-poc-${TAG}"
+          STAGE="pkg/$PKG"
+          mkdir -p "$STAGE/bin"
+          # 仓库内预编译（aarch64 / android armv7：CI 编不了内嵌 QuickJS 的两份）
+          cp -f skills/rt-poc-installer/bin/rt-poc-* "$STAGE/bin/" || true
+          # CI 现编产物，同名覆盖
+          for f in dist/rt-poc-*; do cp -f "$f" "$STAGE/bin/"; done
+          cp -f skills/rt-poc-installer/install.sh "$STAGE/install.sh"
+          cp -f README.md "$STAGE/README.md"
+          chmod +x "$STAGE"/bin/* "$STAGE/install.sh"
+          ( cd "$STAGE" && sha256sum bin/* > SHA256SUMS && ls -l bin )
+          tar -C pkg -czf "rt-poc-${TAG}.tar.gz" "$PKG"
+          echo "--- 包内文件 ---"
+          tar -tzf "rt-poc-${TAG}.tar.gz"
+
+      - name: 生成 Release 说明
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -e
+          shopt -s nullglob
+          PKG="pkg/rt-poc-${TAG}"
           {
-            echo "rt-poc 设备执行器（单进程：devlink WS 保活 + 本地 HTTP API 8399）"
+            echo "### rt-poc ${TAG}"
             echo
-            echo "| 文件 | 字节 | sha256 |"
-            echo "|---|---|---|"
-            for f in "${FILES[@]}"; do
-              echo "| \`$(basename "$f")\` | $(stat -c%s "$f") | \`$(sha256sum "$f" | cut -d' ' -f1)\` |"
+            echo "只发一个文件：\`rt-poc-${TAG}.tar.gz\`，各平台二进制都在包里 \`bin/\`。"
+            echo
+            echo "| 包内文件 | 类型 | 字节 | sha256 |"
+            echo "|---|---|---|---|"
+            for f in "$PKG"/bin/*; do
+              n="$(basename "$f")"
+              case "$n" in
+                rt-poc-sign-*) t="二合一（执行器+HTTP API+登录）" ;;
+                rt-poc-linux-aarch64|rt-poc-android-armv7) t="二合一（执行器+HTTP API+登录）" ;;
+                *) t="纯执行器" ;;
+              esac
+              echo "| \`bin/$n\` | $t | $(stat -c%s "$f") | \`$(sha256sum "$f" | cut -d' ' -f1)\` |"
             done
             echo
-            echo "无 ck 时执行 \`./rt-poc --install\` 会在终端直接打印登录二维码；"
-            echo "安装脚本见 \`skills/rt-poc-installer/install.sh\`。"
+            echo "另含 \`install.sh\`、\`README.md\`、\`SHA256SUMS\`。"
+            echo
+            echo '```'
+            echo "tar xzf rt-poc-${TAG}.tar.gz && cd rt-poc-${TAG}"
+            echo "RT_HOME=/opt/rt-poc ./bin/rt-poc-sign --install   # 没有 ck 时终端直接出登录二维码"
+            echo '```'
+            echo
+            echo "\`--install\` / \`--login\` / \`qr\` 只在二合一那份里有；纯执行器（Windows、musl）跑这三个会明确报错指路。"
+            echo
+            echo "包 sha256：\`$(sha256sum "rt-poc-${TAG}.tar.gz" | cut -d' ' -f1)\`"
           } > NOTES.md
           cat NOTES.md
 
-      - name: 创建 / 更新 Release 并挂资产
+      - name: 创建 / 更新 Release（只挂一个整包）
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -e
-          shopt -s nullglob
-          FILES=(dist/rt-poc-*)
-          echo "资产：${FILES[*]}"
+          FILE="rt-poc-${TAG}.tar.gz"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${FILES[@]}" --clobber
+            gh release upload "$TAG" "$FILE" --clobber
             gh release edit "$TAG" --notes-file NOTES.md
           else
-            gh release create "$TAG" "${FILES[@]}" --title "$TAG" --notes-file NOTES.md
+            gh release create "$TAG" "$FILE" --title "$TAG" --notes-file NOTES.md
           fi
           echo "--- 已上传资产 ---"
           gh release view "$TAG" --json assets -q '.assets[] | "\(.name)  \(.size)B"'
