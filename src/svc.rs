@@ -64,6 +64,114 @@ pub fn completion_url(tab: &str) -> String {
     format!("https://www.doubao.com/chat/completion?{qs}")
 }
 
+fn web_qs(tab: &str) -> String {
+    format!(
+        "version_code=20800&language=zh&device_platform=web&doubao_device_platform=web&aid=497858\
+&os=android&real_aid=497858&pkg_type=release_version&device_id=&pc_version=3.48.5\
+&doubao_pc_version=3.48.5&web_id={TEA_UUID}&tea_uuid={TEA_UUID}&region=CN&sys_region=CN\
+&samantha_web=1&web_platform=browser&use-olympus-account=1&web_tab_id={tab}"
+    )
+}
+
+pub fn prepare_upload_url(tab: &str) -> String {
+    format!("https://www.doubao.com/alice/resource/prepare_upload?{}", web_qs(tab))
+}
+
+pub fn prehandle_url(tab: &str) -> String {
+    format!(
+        "https://www.doubao.com/alice/message/pre_handle_v2_without_conv?{}",
+        web_qs(tab)
+    )
+}
+
+/// 附件的 identifier 必须在 pre_handle 与 chat/completion 里用同一个值，服务端才认领
+pub fn prehandle_body(
+    name: &str,
+    uri: &str,
+    md5: &str,
+    size: u64,
+    identifier: &str,
+    mid: &str,
+    pre_gen: &str,
+) -> String {
+    json!({
+        "uplink_entity": {
+            "entity_type": 2,
+            "entity_content": {
+                "file": {
+                    "file_name": name,
+                    "key": uri,
+                    "md5": md5,
+                    "file_type": 2,
+                    "image": {"key": uri},
+                    "size": size
+                },
+                "image": {"key": uri}
+            },
+            "identifier": identifier
+        },
+        "bot_id": BOT_ID,
+        "local_message_id": mid,
+        "pre_generate_id": pre_gen
+    })
+    .to_string()
+}
+
+/// 带图片附件的 body：图片块(10052)在前，文本块(10000)在后（与 web 前端实测一致）
+pub fn body_of_imgs(cid: &str, txt: &str, imgs: &[Value]) -> (String, String) {
+    let (bs, mid) = body_of(cid, txt);
+    if imgs.is_empty() {
+        return (bs, mid);
+    }
+    let mut v: Value = serde_json::from_str(&bs).unwrap_or(json!({}));
+    let mut blocks: Vec<Value> = Vec::new();
+    for im in imgs {
+        let uri = im.get("uri").and_then(|x| x.as_str()).unwrap_or("");
+        if uri.is_empty() {
+            continue;
+        }
+        let name = im.get("name").and_then(|x| x.as_str()).unwrap_or("image.png");
+        let w = im.get("width").and_then(|x| x.as_u64()).unwrap_or(0);
+        let h = im.get("height").and_then(|x| x.as_u64()).unwrap_or(0);
+        let fmt = im.get("format").and_then(|x| x.as_str()).unwrap_or("png");
+        let ident = im
+            .get("identifier")
+            .and_then(|x| x.as_str())
+            .map(|x| x.to_string())
+            .unwrap_or_else(uuid4);
+        blocks.push(json!({
+            "block_type": 10052,
+            "content": {
+                "attachment_block": {"attachments": [{
+                    "type": 1,
+                    "identifier": ident,
+                    "image": {"name": name, "uri": uri,
+                        "image_ori": {"url": "", "width": w, "height": h, "format": fmt, "url_formats": {}}},
+                    "parse_state": 0, "review_state": 1, "upload_status": 1, "progress": 100, "src": ""
+                }]},
+                "pc_event_block": ""
+            },
+            "block_id": uuid4(), "parent_id": "", "meta_info": [], "extra_info": {}, "append_fields": []
+        }));
+    }
+    let n = blocks.len();
+    if let Some(cb) = v
+        .get_mut("messages")
+        .and_then(|x| x.as_array_mut())
+        .and_then(|a| a.get_mut(0))
+        .and_then(|m| m.get_mut("content_block"))
+        .and_then(|x| x.as_array_mut())
+    {
+        for (i, b) in blocks.into_iter().enumerate() {
+            cb.insert(i, b);
+        }
+        if txt.trim().is_empty() && cb.len() > n {
+            cb.truncate(n);
+        }
+    }
+    (v.to_string(), mid)
+}
+
 /// 断流续拉：web 前端不调新接口，而是把同一个 completion 重发一次，
 /// 只在 option 里加 recovery_option{is_recovery, req_create_time_sec}，
 /// messages 用原来那条（同一个 local_message_id / block_id）。

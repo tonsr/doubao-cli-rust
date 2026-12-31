@@ -262,6 +262,31 @@ docker logs -f rt-poc        # 看到 "WS 已连接" 就成了
 镜像基于 alpine，运行态只有 `rt-poc` + `ca-certificates` + `curl`，常驻内存约 4–5 MB。
 细节见 [`docs/deploy.md`](docs/deploy.md)。
 
+## 图片能力（/upload + images）
+
+截图或本地图片要发给豆包，分两步走：先 `POST /upload` 拿到附件 uri 与 identifier，再带 `images` 发消息。
+
+```bash
+# 1) 上传（支持 {"path":"/path/a.png"} 或 {"b64":"..."}）
+curl -s -X POST http://127.0.0.1:8399/upload -H 'Content-Type: application/json' \
+  --data-binary '{"path":"/tmp/shot.png"}'
+# → {"ok":true,"uri":"tos-cn-i-.../xxx.png","identifier":"<uuid>","pre_handle":true,
+#    "width":..,"height":..,"format":"png","md5":"..","size":..,"total_ms":..}
+
+# 2) 带图发消息（identifier 必须原样带回，否则服务端不产出回复）
+curl -s -X POST http://127.0.0.1:8399/send -H 'Content-Type: application/json' \
+  --data-binary '{"conversation_id":"<cid>","text":"看下这个报错",
+    "images":[{"uri":"tos-cn-i-.../xxx.png","identifier":"<上一步的 uuid>",
+               "name":"shot.png","width":1080,"height":1920,"format":"png"}]}'
+```
+
+链路：`/alice/resource/prepare_upload`(签 STS) → `ApplyImageUpload`(AWS4) → 上传字节 →
+`CommitImageUpload` → **`/alice/message/pre_handle_v2_without_conv`**(登记 identifier) →
+`/chat/completion` 里 `attachment_block.identifier` 用同一个值。
+
+**坑**：漏了 pre_handle 那步，消息会写进会话（`ok:true`）但 assistant 永远空、`streaming:true`。
+STS 在进程内缓存 50 分钟，`/upload` 连续调用不会重复签。
+
 ## 排障对照表
 
 | 现象 | 原因 |
