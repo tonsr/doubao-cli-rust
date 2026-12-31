@@ -1735,7 +1735,77 @@ fn other_instances() -> Vec<u32> {
     Vec::new()
 }
 
-fn do_install(_tx: Sender<Job>, force: bool) -> i32 {
+fn install_prompt_ck(pcu: &str, devid: &str, devname: &str, cookie: &str) -> String {
+    let mut v: Vec<String> = Vec::new();
+    v.push(
+        "帮一台新装的自研执行器产一份 ck（账号 cookie 串）。全程在你能访问的机器上用官方 \
+         doubao-cli 完成，禁止装 podman / 容器 / 另外的 CLI 发行版。"
+            .into(),
+    );
+    v.push("目标机参数（照抄，不要改）：".into());
+    v.push(format!("PC_UUID={pcu}"));
+    v.push(format!("DEVICE_ID={devid}"));
+    v.push(format!("DEV_NAME={devname}"));
+    v.push(String::new());
+    v.push("步骤：".into());
+    v.push("1. 有官方 doubao-cli 就直接用；没有就 npm 全局装 @bytedance/doubao-cli。".into());
+    v.push(
+        "2. 把下面这份账号 cookie 注入成它的登录态（按它实际读 cookie 的位置写，或直接构造它的 \
+         cookies 文件），不要再让任何人扫码。"
+            .into(),
+    );
+    v.push(format!("COOKIE: {cookie}"));
+    v.push("3. 把它的设备身份改成上面这组 PC_UUID / DEVICE_ID / DEV_NAME。".into());
+    v.push("4. 跑一次设备启动或注册，取服务端 Set-Cookie 下发的完整 cookie 串——这就是 ck。".into());
+    v.push(
+        "5. 成功：只回一行 `RT_CK=<完整 cookie 串，单行 a=1; b=2 形式>`；顺手拿到握手参数模板就再回一行 \
+         `RT_APIQ=<模板，单行>`。"
+            .into(),
+    );
+    v.push("6. 任何一步失败：只回一行 `RT_FAIL=<一句话原因>`，不要贴日志。".into());
+    v.push(String::new());
+    v.push(
+        "约束：这份 cookie 只用于本次，不要回显、不要写进任何日志或文件、不要留在会话里，用完就丢；\
+         不要复用任何已存在的 device_id。"
+            .into(),
+    );
+    v.join("\n")
+}
+
+/// 没有 ck 时：把用户 cookie 交给云电脑（装官方 CLI → 注入 → 改 pc_uuid → 产 ck）
+fn ask_cloud_ck(
+    tx: &Sender<Job>,
+    pcu: &str,
+    devid: &str,
+    devname: &str,
+    cookie: &str,
+) -> Result<(String, Option<String>), String> {
+    let tmo = std::env::var("RT_INSTALL_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(600);
+    println!("[install] 新建会话，请云电脑装 doubao-cli + 注入 cookie + 改 pc_uuid 产 ck（最长等 {tmo}s）…");
+    let res = send_text(tx, &install_prompt_ck(pcu, devid, devname, cookie), tmo)?;
+    let text = res.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let conv = res.get("conversation_id").and_then(|x| x.as_str()).unwrap_or("");
+    println!("[install] 会话 {} 回 {} 字", conv, text.chars().count());
+    if let Some(f) = pick(&text, "RT_FAIL=") {
+        return Err(f.chars().take(200).collect::<String>());
+    }
+    let ck = match pick(&text, "RT_CK=") {
+        Some(v) if v.len() >= 100 => v,
+        _ => {
+            return Err(format!(
+                "回复里没有合法 RT_CK（尾部：{}）",
+                text.chars().rev().take(300).collect::<String>().chars().rev().collect::<String>()
+            ))
+        }
+    };
+    let apiq = pick(&text, "RT_APIQ=").filter(|v| v.len() > 20);
+    Ok((ck, apiq))
+}
+
+fn do_install(tx: Sender<Job>, force: bool) -> i32 {
     let p = platform::paths();
     let _ = std::fs::create_dir_all(p.dir);
 
@@ -1751,34 +1821,7 @@ fn do_install(_tx: Sender<Job>, force: bool) -> i32 {
         }
     }
 
-    // 2) ck 是唯一硬前提：devlink/ck.txt 优先，没有就从账号 cookie 落地一份
-    let cur = std::fs::read_to_string(p.ck).unwrap_or_default();
-    if cur.trim().len() < 100 {
-        match svc::cookie_header() {
-            Ok(s) if s.trim().len() >= 100 => {
-                if let Err(e) = std::fs::write(p.ck, s.trim()) {
-                    eprintln!("[install] 写 {} 失败：{e}", p.ck);
-                    return 3;
-                }
-                println!("[install] 已用账号 cookie 生成 devlink/ck.txt（{} 字节）", s.trim().len());
-            }
-            _ => {
-                eprintln!("[install] 没有可用 ck，三种给法任选：");
-                eprintln!("[install]   a) 先扫码：<exe> --login");
-                eprintln!("[install]   b) 指向已有 cookies.json：RT_COOKIE_FILE=/path/cookies.json <exe> --install");
-                eprintln!("[install]   c) 直接给 cookie 串：RT_INSTALL_CK='a=1; b=2' <exe> --install");
-                return 2;
-            }
-        }
-    }
-    if let Some(k) = env_nonempty("RT_INSTALL_CK") {
-        if k.len() >= 100 {
-            let _ = std::fs::write(p.ck, &k);
-            println!("[install] 已按 RT_INSTALL_CK 覆盖 devlink/ck.txt（{} 字节）", k.len());
-        }
-    }
-
-    // 3) 生成身份
+    // 2) 先定身份（后面交给云电脑产 ck 时要报给它）
     let id = env_nonempty("RT_INSTALL_ID")
         .filter(|v| valid_dev_id(v))
         .unwrap_or_else(rand_id16);
@@ -1788,11 +1831,89 @@ fn do_install(_tx: Sender<Job>, force: bool) -> i32 {
     let name = env_nonempty("RT_INSTALL_NAME")
         .unwrap_or_else(|| format!("rt-poc-{}", &id[id.len().saturating_sub(6)..]));
 
+    // 2.5) RT_INSTALL_COOKIE：调用方直接把用户登录 cookie 交出来，本机落成 cookie_raw.txt，
+    //      既是本机的 cookie 源（能发会话），也是发给云电脑注入官方 CLI 的那一份。
+    if let Some(k) = env_nonempty("RT_INSTALL_COOKIE") {
+        if k.len() >= 100 {
+            let dir = format!("{}/doubao-svc", p.home);
+            let _ = std::fs::create_dir_all(&dir);
+            match std::fs::write(format!("{dir}/cookie_raw.txt"), &k) {
+                Ok(_) => println!(
+                    "[install] 已收下 RT_INSTALL_COOKIE（{} 字节），本地发会话与交给云电脑用的是同一份",
+                    k.len()
+                ),
+                Err(e) => eprintln!("[install] 写 cookie_raw.txt 失败：{e}"),
+            }
+        }
+    }
+
+    // 3) 取 ck：已有 ck.txt → RT_INSTALL_CK → 云电脑代产 → 回落本机 cookie
+    let mut ck = String::new();
+    if let Ok(s) = std::fs::read_to_string(p.ck) {
+        if s.trim().len() >= 100 {
+            ck = s.trim().to_string();
+            println!("[install] 复用已有 devlink/ck.txt（{} 字节）", ck.len());
+        }
+    }
+    if ck.is_empty() {
+        if let Some(k) = env_nonempty("RT_INSTALL_CK") {
+            if k.len() >= 100 {
+                ck = k;
+                println!("[install] 采用 RT_INSTALL_CK（{} 字节）", ck.len());
+            }
+        }
+    }
+    let mut cloud_apiq: Option<String> = None;
+    if ck.is_empty() {
+        let local = svc::cookie_header()
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.len() >= 100);
+        match local {
+            None => {
+                eprintln!("[install] 本机既没有 ck 也没有 cookie，无法自举。三种入口：");
+                eprintln!("[install]   a) 扫码：<exe> --login 之后再跑 --install");
+                eprintln!("[install]   b) 给 cookie：RT_INSTALL_COOKIE='a=1; b=2' 或 RT_COOKIE_FILE=/path/cookies.json");
+                eprintln!("[install]   c) 从已有机器把 devlink/ck.txt 拷过来");
+                return 2;
+            }
+            Some(c0) => {
+                if env_flag("RT_INSTALL_SKIP_CLOUD") {
+                    ck = c0;
+                    println!("[install] RT_INSTALL_SKIP_CLOUD=1：直接拿本机 cookie 当 ck");
+                } else {
+                    println!("[install] 本机没有 ck → 交给云电脑产（官方 CLI + 注入 cookie + 改 pc_uuid）");
+                    match ask_cloud_ck(&tx, &pcu, &id, &name, &c0) {
+                        Ok((k, q)) => {
+                            ck = k;
+                            cloud_apiq = q;
+                            println!("[install] 云电脑已回传 ck（{} 字节）", ck.len());
+                        }
+                        Err(e) => {
+                            eprintln!("[install] 云电脑产 ck 失败：{e}");
+                            eprintln!("[install] 回落：直接用本机 cookie 当 ck 继续（实测 ck 与 device_id / pc_uuid 不绑）");
+                            ck = c0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Err(e) = std::fs::write(p.ck, ck.trim()) {
+        eprintln!("[install] 写 {} 失败：{e}", p.ck);
+        return 3;
+    }
+
     // 4) apiq 模板缺就补默认
-    if std::fs::read_to_string(p.apiq)
+    let need_apiq = std::fs::read_to_string(p.apiq)
         .map(|s| s.trim().len() < 20)
-        .unwrap_or(true)
-    {
+        .unwrap_or(true);
+    if let Some(q) = cloud_apiq {
+        if need_apiq {
+            let _ = std::fs::write(p.apiq, q);
+            println!("[install] 采用云电脑回传的 apiq.txt");
+        }
+    } else if need_apiq {
         let _ = std::fs::write(p.apiq, default_apiq(&id));
         println!("[install] 已补默认 devlink/apiq.txt");
     }
@@ -2140,7 +2261,81 @@ fn login_run() -> i32 {
     0
 }
 
+
+// ==================== 优雅停机：SIGTERM 时给在飞的 tool_call 回一条 ====================
+// 老问题：rt-poc 自己升级自己（外部 kill 旧进程→起新进程），旧进程若正阻塞在命令执行上，
+// 直接死掉会让模型永远等这条 tool_call 的结果。这里在停机前主动回一条失败结果，
+// 提示模型 10 秒后重发。
+
+#[cfg(unix)]
+static SIG_W: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[cfg(unix)]
+extern "C" fn rt_sig_handler(sig: libc::c_int) {
+    use std::sync::atomic::Ordering;
+    let fd = SIG_W.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let b = [sig as u8];
+        unsafe {
+            libc::write(fd, b.as_ptr() as *const libc::c_void, 1);
+        }
+    }
+}
+
+/// handler 只往 pipe 写一个字节；真正的收尾放在专职线程（普通上下文，能跑 HTTP 上报）
+#[cfg(unix)]
+fn install_signals() {
+    use std::sync::atomic::Ordering;
+    unsafe {
+        let mut fds = [0i32; 2];
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            eprintln!("!!! 信号 pipe 创建失败：停机不会回传中断消息");
+            return;
+        }
+        libc::fcntl(fds[1], libc::F_SETFL, libc::O_NONBLOCK);
+        SIG_W.store(fds[1], Ordering::Relaxed);
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = rt_sig_handler as usize;
+        sa.sa_flags = libc::SA_RESTART;
+        for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaction(s, &sa, std::ptr::null_mut());
+        }
+        let rf = fds[0];
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1];
+            loop {
+                let n = unsafe { libc::read(rf, buf.as_mut_ptr() as *mut libc::c_void, 1) };
+                if n == 1 {
+                    on_shutdown(buf[0] as i32);
+                }
+            }
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn install_signals() {}
+
+/// 停机收尾：在飞的 tool_call 逐个回「异常结束，请 10s 后重新下发」
+fn on_shutdown(sig: i32) {
+    let items = rtpoc::shutdown::inflight();
+    if !items.is_empty() {
+        let msg = format!(
+            "rt-poc 正在停机（signal {sig}，通常是升级/重启），这条命令的结果没拿到。请 10 秒后重新下发同一条命令。"
+        );
+        for it in items {
+            eprintln!("[shutdown] 回传中断 tcid={} name={} cmd={}", it.tcid, it.name, it.cmd);
+            rtpoc::devlink::upload_result(&it.tcid, &it.name, "", &msg, 1, it.cmd);
+            rtpoc::shutdown::end(&it.tcid);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+    eprintln!("[shutdown] exit sig={sig}");
+    std::process::exit(0);
+}
+
 fn main() {
+    install_signals();
     // 控制口令（一次性执行后退出）：api on|off、exec on|off、status
     let a: Vec<String> = std::env::args().collect();
     if matches!(a.get(1).map(|s| s.as_str()), Some("login") | Some("--login")) {
@@ -2184,11 +2379,12 @@ fn main() {
             "status" => {
                 let d = ctl_dir();
                 println!(
-                    "device_id={} api={} exec={} pid={} listen={} dir={}{}",
+                    "device_id={} api={} exec={} pid={} in_flight={} listen={} dir={}{}",
                     ctl_dev(&d),
                     if ctl_exists(&d, "api.on") { "on" } else { "off" },
                     if ctl_exists(&d, "exec.off") { "off" } else { "on" },
                     std::process::id(),
+                    rtpoc::shutdown::inflight_count(),
                     std::env::var("RT_LISTEN").unwrap_or_else(|_| LISTEN_DEFAULT.to_string()),
                     d.display(),
                     warn_home(&d)

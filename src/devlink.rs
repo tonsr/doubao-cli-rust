@@ -439,7 +439,7 @@ pub fn run_sh_timeout(cmd: &str, timeout_secs: u64) -> (i32, String, String) {
     (code, out, err)
 }
 
-fn upload_result(tcid: &str, name: &str, out: &str, err: &str, rc: i32, cmd: i64) {
+pub fn upload_result(tcid: &str, name: &str, out: &str, err: &str, rc: i32, cmd: i64) {
     let mut text = out.to_string();
     if !err.is_empty() {
         if !text.is_empty() {
@@ -1549,6 +1549,7 @@ fn process_tool(node: &Value, cmd: i64) {
             .collect::<String>()
             .replace('\n', " ")
     ));
+    crate::shutdown::begin(&tcid, &name, cmd);
     let (rc, out, err) = if name.eq_ignore_ascii_case("taskoutput") {
         taskoutput_tool(&input)
     } else if name.eq_ignore_ascii_case("taskstop") {
@@ -1671,6 +1672,7 @@ fn process_tool(node: &Value, cmd: i64) {
         "### 执行 rc={rc} out={}",
         out.chars().take(200).collect::<String>().replace('\n', " ")
     ));
+    crate::shutdown::end(&tcid);
     upload_result(&tcid, &name, &out, &err, rc, cmd);
 }
 
