@@ -31,6 +31,9 @@ pub fn print_usage(home: &str, sign: bool) {
         out.push_str("  send [--sessionid <id>] [-t 秒] '<文本>'  发一条消息并打印回复（不给会话 id 会新建，易触发验证）\n");
         out.push_str("  api on|off                      放行/封锁 8399 上的端点（默认 off：除 /health /rss 一律 503；\n");
         out.push_str("                                  监听本身另由 RT_API / RT_LISTEN 控制，默认是开着的）\n");
+        out.push_str("  dispatch <设备名|id> <号> [json]    往**别的设备**下发一条 dispatch command（客户端选设备说话就是这一跳）\n");
+        out.push_str("                                  号：200=get_meta 300=completion_request(让对方自己跑一次对话)\n");
+        out.push_str("                                      6001=init_agent_env 6002=tool_call 6003=cmd_call\n");
         out.push_str("  exec on|off                     开/停接收端下发的命令与工具\n");
         out.push_str("  status                          打印 device_id / api / exec / pid / in_flight / listen / dir\n");
         out.push_str("\nHTTP（只绑 127.0.0.1:8399，不进局域网）——这是给同机客户端用的全量后端，\n");
@@ -149,6 +152,33 @@ pub fn dispatch(args: &[String], sign: bool) -> Option<i32> {
 
     // rt-poc-sign send '<文本>' <会话id>：要算 a_bogus，只能在 sign 构建里
     #[cfg(feature = "sign")]
+    // dispatch <设备名|id> <command号> [payload-json]
+    // 客户端"选设备后说话"走的就是这一条：POST /alice/dispatch/send_command。
+    if a.len() > 3 && first == Some("dispatch") {
+        let target = a[2].clone();
+        let cmd: i64 = match a[3].parse() {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("dispatch: command 要是数字（200/300/6001/6002/6003）");
+                return Some(2);
+            }
+        };
+        let body = match a.get(4) {
+            Some(js) => match serde_json::from_str::<serde_json::Value>(js) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("dispatch: payload 不是合法 JSON：{e}");
+                    return Some(2);
+                }
+            },
+            None => serde_json::json!({}),
+        };
+        let r = crate::devlink::send_command(&target, cmd, body);
+        let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+        return Some(if ok { 0 } else { 1 });
+    }
+
     if a.len() > 2 && first == Some("send") {
         // 两种写法都认：`send "文本" [会话id]`（旧）与 `send --sessionid <id> -t 180 "文本"`（新）
         let mut text = String::new();

@@ -2274,7 +2274,7 @@ fn dbool(d: &Value, k: &str) -> Option<bool> {
 }
 
 /// 在设备表里按名字或 id 找目标，返回 (device_id, device_name, is_online, enable_control)
-fn find_device(target: &str) -> Option<(String, String, Option<bool>, Option<bool>)> {
+pub fn find_device(target: &str) -> Option<(String, String, Option<bool>, Option<bool>, i64)> {
     let c = ctx();
     let pq = apiq_with_dev(dev());
     for path in ["/alice/dispatch/all_devices_v2", "/alice/dispatch/all_devices"] {
@@ -2316,9 +2316,50 @@ fn find_device(target: &str) -> Option<(String, String, Option<bool>, Option<boo
             dstr(d, "device_name"),
             dbool(d, "is_online"),
             dbool(d, "enable_control"),
+            d.get("app_id").and_then(|x| x.as_i64()).unwrap_or(APP),
         ));
     }
     None
+}
+
+/// 向目标设备下发一条 dispatch command（客户端"遥控"语义）。
+///
+/// 这是官方客户端选设备后说话走的那一跳：`POST /alice/dispatch/send_command`
+/// body = {target_device_id, target_app_id, payload}，其中 payload 是设备侧收到的
+/// `{command, command_id, source_device_id, source_app_id, body}` 的 JSON 字符串。
+/// command 号：200 get_meta、300 completion_request（= 让那台设备自己去跑一次对话）、
+///            6001 init_agent_env、6002 tool_call、6003 cmd_call。
+pub fn send_command(target: &str, command: i64, body: Value) -> Value {
+    dev_setup_for_cli();
+    let (tid, tname, online, _ctrl, tapp) = match find_device(target) {
+        Some(x) => x,
+        None => return json!({"ok": false, "err": format!("设备表里找不到 {target}")}),
+    };
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let cid = format!("rt-{ms}");
+    let payload = json!({
+        "command": command,
+        "command_id": cid,
+        "source_device_id": dev(),
+        "source_app_id": APP,
+        "source_uuid": format!("rt-{}", dev()),
+        "body": body,
+    });
+    let b = json!({
+        "target_device_id": tid,
+        "target_app_id": tapp,
+        "payload": payload.to_string(),
+    });
+    let r = api("/alice/dispatch/send_command", &b, 30);
+    json!({
+        "ok": r.get("code").and_then(|x| x.as_i64()) == Some(0),
+        "target_device_id": tid, "target_name": tname, "target_app_id": tapp,
+        "online": online, "command": command, "command_id": cid,
+        "resp": r
+    })
 }
 
 /// rt-poc remove-device <名字|device_id>
@@ -2334,7 +2375,7 @@ pub fn remove_device(target: &str) {
         return;
     }
 
-    let (tid, tname, tonline, tctrl) = match find_device(target) {
+    let (tid, tname, tonline, tctrl, _tapp) = match find_device(target) {
         Some(x) => x,
         None => {
             eprintln!("!! 设备表里找不到 {target}（跑 rt-poc devices 看列表）");
