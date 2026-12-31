@@ -63,11 +63,14 @@ jobs:
 
       # 签名 SDK（assets/bdms-sdk.js + entry.js）不入库，由 repo secret 注入：
       #   ASSETS_TGZ_B64 = tar czf - assets | base64 -w0
-      - name: 还原签名 SDK（secret 注入）
-        if: matrix.name == 'windows-x86_64-gnu' && secrets.ASSETS_TGZ_B64 != ''
+      - name: 还原签名 SDK（仓库内密文 + secret 密钥）
+        if: matrix.name == 'windows-x86_64-gnu' && secrets.ASSETS_KEY != ''
         env:
-          ASSETS_TGZ_B64: ${{ secrets.ASSETS_TGZ_B64 }}
-        run: echo "$ASSETS_TGZ_B64" | base64 -d | tar xz -C .
+          ASSETS_KEY: ${{ secrets.ASSETS_KEY }}
+        run: |
+          test -f assets/private.enc || { echo "缺 assets/private.enc"; exit 1; }
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -a -pass "pass:$ASSETS_KEY" -in assets/private.enc | tar xz -C .
+          ls -l assets/*.js
 
       - name: 构建（默认不含内嵌 QuickJS）
         run: cargo build --release --bin rt-poc --target ${{ matrix.target }}
@@ -81,7 +84,7 @@ jobs:
       # Windows 的 sign 版：QuickJS 用 mingw gcc 交叉编成 PE 静态库，
       # 由 build.rs 在 sign 特性下自动跑 qjs-build.sh（CC/AR 从环境变量取）。
       - name: 构建签名服务（Windows x86_64，gnu 工具链）
-        if: matrix.name == 'windows-x86_64-gnu' && secrets.ASSETS_TGZ_B64 != ''
+        if: matrix.name == 'windows-x86_64-gnu' && secrets.ASSETS_KEY != ''
         env:
           CC: x86_64-w64-mingw32-gcc
           AR: x86_64-w64-mingw32-ar
