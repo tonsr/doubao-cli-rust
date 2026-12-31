@@ -113,12 +113,15 @@ jobs:
 
       - name: 生成资产清单
         run: |
+          shopt -s nullglob
+          FILES=(dist/rt-poc-*)
+          [ ${#FILES[@]} -gt 0 ] || { echo "dist 里没有 rt-poc-* 资产"; exit 1; }
           {
             echo "rt-poc 设备执行器（单进程：devlink WS 保活 + 本地 HTTP API 8399）"
             echo
             echo "| 文件 | 字节 | sha256 |"
             echo "|---|---|---|"
-            for f in dist/*; do
+            for f in "${FILES[@]}"; do
               echo "| \`$(basename "$f")\` | $(stat -c%s "$f") | \`$(sha256sum "$f" | cut -d' ' -f1)\` |"
             done
             echo
@@ -133,11 +136,14 @@ jobs:
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -e
+          shopt -s nullglob
+          FILES=(dist/rt-poc-*)
+          echo "资产：${FILES[*]}"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+            gh release upload "$TAG" "${FILES[@]}" --clobber
             gh release edit "$TAG" --notes-file NOTES.md
           else
-            gh release create "$TAG" dist/* --title "$TAG" --notes-file NOTES.md
+            gh release create "$TAG" "${FILES[@]}" --title "$TAG" --notes-file NOTES.md
           fi
           echo "--- 已上传资产 ---"
           gh release view "$TAG" --json assets -q '.assets[] | "\(.name)  \(.size)B"'
