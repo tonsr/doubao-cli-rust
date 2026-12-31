@@ -152,9 +152,10 @@ command 号（官方枚举原样）：
 |---|---|---|
 | 100/101 | `DEVICE_ENABLE_CONTROL_REQUEST/RESPONSE` | 开控制权 |
 | 200/201 | `GET_META_REQUEST/RESPONSE` | 探活 + 取对端 sandbox/skills，rt-poc 已实现接收 |
-| 300/301 | `COMPLETION_REQUEST/RESPONSE` | **选设备发消息**：body 带整条 `chat_query_uplink_body`，对端自己跑一次对话 |
-| 400 | `DEVICE_STATUS_CHANGE` | 上线/下线/控制权变化通知 |
+| 300/301 | `COMPLETION_REQUEST/RESPONSE` | **设备间互控**：body 带整条 `chat_query_uplink_body`，对端用自己的 cookie 把这句话跑到完。**不是**客户端那个"选设备"，rt-poc 目前只落盘不执行 |
+| 400 | `DEVICE_STATUS_CHANGE` | 上线/下线/控制权变化通知，rt-poc 已接收并回 ACK（`cid=device_status_change_*`） |
 | 6001/6002/6003 | `init_agent_env` / `tool_call` / `cmd_call` | agent 工具通道，rt-poc 已实现接收 |
+| 6004 | 会话结束通知（日志 `[agent_finished] status=…`） | 一轮 agent 跑完的回执，rt-poc 已接收并回 `cmd_result(6004)` |
 
 实测（`.41`）：
 
