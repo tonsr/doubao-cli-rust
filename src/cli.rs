@@ -28,7 +28,7 @@ pub fn print_usage(home: &str, sign: bool) {
     out.push_str("  history <会话id> [条数] [anchor] [方向] [raw]   拉历史\n");
     if sign {
         out.push_str("\n发消息与控制（要算 a_bogus，内嵌 QuickJS 提供）\n");
-        out.push_str("  send '<文本>' [会话id]           发一条消息并打印回复（不给 id 会新建会话，易触发验证）\n");
+        out.push_str("  send [--sessionid <id>] [-t 秒] '<文本>'  发一条消息并打印回复（不给会话 id 会新建，易触发验证）\n");
         out.push_str("  api on|off                      放行/封锁 8399 上的端点（默认 off：除 /health /rss 一律 503；\n");
         out.push_str("                                  监听本身另由 RT_API / RT_LISTEN 控制，默认是开着的）\n");
         out.push_str("  exec on|off                     开/停接收端下发的命令与工具\n");
@@ -37,15 +37,26 @@ pub fn print_usage(home: &str, sign: bool) {
         out.push_str("      豆包 TV 就是这套：TV 只做 UI，发消息/传图/拿直链/拉历史全走这里。\n");
         out.push_str("      两层开关：监听=RT_API/RT_LISTEN（默认开）；放行=devlink/api.on 文件（默认关，改完不用重启）\n");
         out.push_str("  POST /sign                      {url,body}        → a_bogus\n");
-        out.push_str("  POST /send                      {conv,text}       发消息（conv 要给已存在的会话 id）\n");
+        out.push_str("  POST /send                      {conversation_id,text,timeout?=150,async?,images?}\n");
+        out.push_str("                                  conversation_id 要给已存在的会话 id，留空会新建（易触发验证）\n");
         out.push_str("  POST /upload                    {path}|{b64}     图片上传，拿 identifier\n");
-        out.push_str("  POST /file_url                  {uri,identifier}  换可访问直链（main_url）\n");
+        out.push_str("  POST /file_url                  {uri}             换可访问直链（main_url）\n");
         out.push_str("  GET  /sessions?limit=10                           会话列表\n");
-        out.push_str("  GET  /history?conv=..&limit=20                    历史消息\n");
-        out.push_str("  GET  /img?url=..                                  图片代理（落盘缓存）\n");
+        out.push_str("  GET  /history?conversation_id=..&limit=20         历史消息\n");
+        out.push_str("  GET  /img?u=<urlencoded>                          图片代理（落盘缓存）\n");
         out.push_str("  GET  /health                                      引擎加载状态、签名计数（不受开关限制）\n");
         out.push_str("  GET  /rss                                         进程内存（不受开关限制）\n");
         out.push_str("  鉴权：设了 RT_TOKEN 就得带头 X-Token: <值> 或 ?token=<值>；不给 token 时同机任意进程都能用你的账号\n");
+        out.push_str("\n常见调用（同机 shell 直接跑，不需要 SDK）\n");
+        out.push_str("  rt-poc-sign sessions 5                              # 先拿一个已存在的会话 id\n");
+        out.push_str("  rt-poc-sign send --sessionid <id> \"今天几点下班\"     # 续到该会话里发\n");
+        out.push_str("  rt-poc-sign send -s <id> -t 300 \"跑个长的\"           # -t 超时秒数，默认 180\n");
+        out.push_str("  rt-poc-sign history <id> 20                          # 拉历史\n");
+        out.push_str("  curl -s 127.0.0.1:8399/sessions?limit=5              # 同一件事走 HTTP\n");
+        out.push_str("  curl -s -X POST 127.0.0.1:8399/send -d '{\"conversation_id\":\"<id>\",\"text\":\"hi\"}'\n");
+        out.push_str("  curl -s -X POST 127.0.0.1:8399/sign -d '{\"url\":\"https://www.doubao.com/x\",\"body\":\"{}\"}'\n");
+        out.push_str("  没有 --devicename 这种参数：会话属于账号，跟哪台机器无关；设备只决定\n");
+        out.push_str("  谁来执行服务端下发的工具调用（devlink 那条链）。要列出本账号设备用 `devices`。\n");
         out.push_str("\n环境变量：RT_HOME(默认~) RT_DEVLINK=0|1 RT_LISTEN=127.0.0.1:8399 RT_API=0|1 RT_TOKEN=.. \n");
         out.push_str("          RT_DOMAINS=<bdms-sdk.js/entry.js 目录> RT_CA_FILE=<自签根证书 pem，冒号分隔>\n");
         out.push_str("          RT_IMGCACHE=</img 缓存目录> RT_INSTALL_CK / RT_INSTALL_ID / RT_INSTALL_SKIP_CLOUD…\n");
@@ -139,8 +150,39 @@ pub fn dispatch(args: &[String], sign: bool) -> Option<i32> {
     // rt-poc-sign send '<文本>' <会话id>：要算 a_bogus，只能在 sign 构建里
     #[cfg(feature = "sign")]
     if a.len() > 2 && first == Some("send") {
-        let text = a[2].clone();
-        let conv = a.get(3).cloned().unwrap_or_default();
+        // 两种写法都认：`send "文本" [会话id]`（旧）与 `send --sessionid <id> -t 180 "文本"`（新）
+        let mut text = String::new();
+        let mut conv = String::new();
+        let mut timeout = 180u64;
+        let mut i = 2;
+        while i < a.len() {
+            match a[i].as_str() {
+                "--sessionid" | "--conv" | "-s" => {
+                    i += 1;
+                    if let Some(v) = a.get(i) {
+                        conv = v.clone();
+                    }
+                }
+                "--timeout" | "-t" => {
+                    i += 1;
+                    if let Some(v) = a.get(i) {
+                        timeout = v.parse::<u64>().unwrap_or(180);
+                    }
+                }
+                other => {
+                    if text.is_empty() {
+                        text = other.to_string();
+                    } else if conv.is_empty() {
+                        conv = other.to_string();
+                    }
+                }
+            }
+            i += 1;
+        }
+        if text.trim().is_empty() {
+            eprintln!("send: 缺少消息内容。用法 `rt-poc-sign send --sessionid <id> \"文本\"`");
+            return Some(2);
+        }
         let (b, _mid) = crate::svc::body_of(&conv, &text);
         let url = crate::svc::completion_url(&crate::svc::uuid4());
         let cookie = match crate::svc::cookie_header() {
@@ -157,9 +199,11 @@ pub fn dispatch(args: &[String], sign: bool) -> Option<i32> {
                 return Some(1);
             }
         };
-        let r = crate::svc::send_sse(&su, &b, 180);
+        let r = crate::svc::send_sse(&su, &b, timeout);
+        // 给 shell 用就要有退出码：成功 0，失败 1（原来一律 0，脚本判不出成败）
+        let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
         println!("{}", serde_json::to_string(&r).unwrap_or_default());
-        return Some(0);
+        return Some(if ok { 0 } else { 1 });
     }
 
     let _ = &home;

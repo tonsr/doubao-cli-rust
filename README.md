@@ -169,12 +169,27 @@ rt-poc --remove-device <名字|device_id>  # 同上，长参数写法
 | GET | `/health` | `{ok, loaded, signs, init_ms, rss_kb, rss_loaded_kb, engine:"qjs", send:"curl"}` |
 | GET | `/rss` | 同上（内存快照，不看 api.on 也能查） |
 
+### 一条命令就能问（不用写代码）
+
+```bash
+rt-poc-sign sessions 5                          # 挑一个已存在的会话，拿到 id
+rt-poc-sign send --sessionid <id> "今天几点下班"   # 命令行动作跟 curl 完全等价
+rt-poc-sign send -s <id> -t 300 "跑个长的"         # -t 超时秒数，默认 180
+rt-poc-sign history <id> 20                      # 拉该会话历史
+```
+
+退出码：`0` 成功、`1` 业务失败（JSON 里 `ok:false`）、`2` 参数缺失。脚本可以直接
+`if rt-poc-sign send -s "$CID" "..." >/dev/null; then ...` 判断。
+
+没有 `--devicename` 这类参数，这是设计使然：**会话属于账号，跟哪台机器无关**。设备只决定"服务端把工具调用
+派给谁执行"（devlink 那条链），和发消息是两条不同的链路。要看本账号下有哪些设备，用 `devices`。
+
 ### 签名 / 发消息
 
 | 方法 | 路径 | 请求体 | 说明 |
 |---|---|---|---|
 | POST | `/sign` | `{url, body?}` | 用内嵌 QuickJS 给 URL 补 `a_bogus` 等签名参数，返回签名后的 url 与耗时 |
-| POST | `/send` | `{text, conversation_id?, timeout?=150, async?}` | 签名 + 直连 `/chat/completion` 发一句话。同步回 SSE 结果（含 `sign_ms`/`total_ms`）；`async=true` 立刻回 `202` + tag，用 `/jobs/<tag>` 取结果。**`conversation_id` 尽量别留空**：空值会新建会话并回填，但新会话首条消息容易被风控要求人机验证（`verify`），定时脚本应先用 `GET /sessions` 取一个已有 id 存起来复用 |
+| POST | `/send` | `{text, conversation_id?, timeout?=150, async?, images?}` | 签名 + 直连 `/chat/completion` 发一句话。同步回 SSE 结果（含 `sign_ms`/`total_ms`）；`async=true` 立刻回 `202` + tag，用 `/jobs/<tag>` 取结果。**`conversation_id` 尽量别留空**：空值会新建会话并回填，但新会话首条消息容易被风控要求人机验证（`verify`），定时脚本应先用 `GET /sessions` 取一个已有 id 存起来复用 |
 | POST | `/chat` | `{text, conversation_id?, timeout?, idle?, progress?}` | 长等待式对话（`progress=true` 时每 3s 刷状态），给本机应用/脚本用 |
 | POST | `/resume` | 同 `/chat` | 续聊同一会话（走 resume 记录） |
 
