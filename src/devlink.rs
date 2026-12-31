@@ -447,6 +447,7 @@ fn upload_result(tcid: &str, name: &str, out: &str, err: &str, rc: i32, cmd: i64
         }
         text.push_str(err);
     }
+    let (text, imgs) = split_imgs(&text);
     let text = text.chars().take(20000).collect::<String>();
     if cmd == 6003 {
         let mut cr = json!({"id": tcid, "code": if rc == 0 {0} else {1}});
@@ -471,7 +472,7 @@ fn upload_result(tcid: &str, name: &str, out: &str, err: &str, rc: i32, cmd: i64
         "id": tcid,
         "name": if name.is_empty() {"Bash"} else {name},
         "tool_call_id": tcid,
-        "content": [{"type": "text", "text": text}],
+        "content": content_of(&text, &imgs),
         "is_skip": false,
         "exit_code": rc,
         "is_error": rc != 0
@@ -596,6 +597,157 @@ fn resolve_path(p: &str) -> std::path::PathBuf {
     }
 }
 
+fn api_base() -> Result<String, String> {
+    let listen = std::env::var("RT_LISTEN").unwrap_or_else(|_| "127.0.0.1:8399".to_string());
+    if listen.trim().is_empty() || listen == "off" || listen == "0" {
+        return Err("本机 HTTP API 未开启（RT_LISTEN=off）".to_string());
+    }
+    Ok(listen)
+}
+
+fn api_json(pathname: &str, body: &str, timeout_s: u64) -> Result<Value, String> {
+    let base = api_base()?;
+    let url = format!("http://{base}{pathname}");
+    let out = std::process::Command::new("curl")
+        .arg("-s")
+        .arg("-m")
+        .arg(timeout_s.to_string())
+        .arg("-X")
+        .arg("POST")
+        .arg("-H")
+        .arg("Content-Type: application/json")
+        .arg("--data-binary")
+        .arg(body)
+        .arg(&url)
+        .output()
+        .map_err(|e| format!("curl 起不来: {e}"))?;
+    let t = String::from_utf8_lossy(&out.stdout).to_string();
+    serde_json::from_str::<Value>(&t)
+        .map_err(|e| format!("解析失败 {e}: {}", t.chars().take(200).collect::<String>()))
+}
+
+fn mime_of(fp: &std::path::Path) -> String {
+    match fp
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+/// 先 /upload 走 ImageX 全链路拿内部 uri，再 /file_url 换可访问的签名直链
+fn upload_and_link(fp: &std::path::Path) -> Result<Value, String> {
+    let p = fp.to_string_lossy().to_string();
+    let up = api_json("/upload", &json!({"path": p}).to_string(), 120)?;
+    if up.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(format!(
+            "上传失败: {}",
+            up.to_string().chars().take(200).collect::<String>()
+        ));
+    }
+    let uri = up.get("uri").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let mut url = String::new();
+    if !uri.is_empty() {
+        if let Ok(fv) = api_json("/file_url", &json!({"uri": uri.clone()}).to_string(), 60) {
+            url = fv.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        }
+    }
+    Ok(json!({
+        "uri": if url.is_empty() { uri.clone() } else { url },
+        "tos_uri": uri,
+        "mimeType": mime_of(fp),
+        "path": p,
+        "width": up.get("width").cloned().unwrap_or(json!(0)),
+        "height": up.get("height").cloned().unwrap_or(json!(0)),
+        "identifier": up.get("identifier").cloned().unwrap_or(json!("")),
+        "bytes": up.get("size").cloned().unwrap_or(json!(0))
+    }))
+}
+
+fn file_batch_upload(input: &Value) -> (i32, String, String) {
+    let list: Vec<String> = input
+        .get("path_list")
+        .or_else(|| input.get("pathList"))
+        .or_else(|| input.get("files"))
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| {
+                    x.as_str().map(|s| s.to_string()).or_else(|| {
+                        x.get("path").and_then(|p| p.as_str()).map(|s| s.to_string())
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if list.is_empty() {
+        return (1, String::new(), "FileBatchUpload: 缺 path_list".to_string());
+    }
+    let mut ok: Vec<Value> = Vec::new();
+    let mut errs: Vec<String> = Vec::new();
+    for p in list {
+        match upload_and_link(std::path::Path::new(&p)) {
+            Ok(v) => ok.push(v),
+            Err(e) => errs.push(format!("{p}: {e}")),
+        }
+    }
+    if ok.is_empty() {
+        return (1, String::new(), errs.join("; "));
+    }
+    (
+        0,
+        format!("已上传 {} 个文件\n__RT_IMGS__{}", ok.len(), json!(ok)),
+        errs.join("; "),
+    )
+}
+
+/// 把 out 里的图片标记行摘出来，正文与图片分开
+fn split_imgs(out: &str) -> (String, Vec<Value>) {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut imgs: Vec<Value> = Vec::new();
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("__RT_IMG__") {
+            if let Ok(v) = serde_json::from_str::<Value>(rest) {
+                imgs.push(v);
+                continue;
+            }
+        }
+        if let Some(rest) = line.strip_prefix("__RT_IMGS__") {
+            if let Ok(Value::Array(a)) = serde_json::from_str::<Value>(rest) {
+                imgs.extend(a);
+                continue;
+            }
+        }
+        kept.push(line);
+    }
+    (kept.join("\n"), imgs)
+}
+
+fn content_of(text: &str, imgs: &[Value]) -> Value {
+    let mut arr: Vec<Value> = vec![json!({"type": "text", "text": text})];
+    for im in imgs {
+        arr.push(json!({
+            "type": "image",
+            "uri": im.get("uri").cloned().unwrap_or(json!("")),
+            "mimeType": im.get("mimeType").cloned().unwrap_or(json!("")),
+            "path": im.get("path").cloned().unwrap_or(json!("")),
+            "width": im.get("width").cloned().unwrap_or(json!(0)),
+            "height": im.get("height").cloned().unwrap_or(json!(0))
+        }));
+    }
+    Value::Array(arr)
+}
+
 fn read_tool(input: &Value) -> (i32, String, String) {
     let raw = arg_str(input, &["file_path", "filePath", "path", "file"]);
     if raw.is_empty() {
@@ -623,15 +775,24 @@ fn read_tool(input: &Value) -> (i32, String, String) {
         ext.as_str(),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "heic"
     ) {
-        return (
-            0,
-            format!(
-                "[图片] {} {}B —— 本执行器还没有图片上传通道（FileBatchUpload 未实现），模型看不到像素；先用 Bash（file/identify 等）处理，或等上传链路补齐",
-                fp.display(),
-                size
+        return match upload_and_link(&fp) {
+            Ok(v) => (
+                0,
+                format!("[图片] {} {}B 已上传
+__RT_IMG__{}", fp.display(), size, v),
+                String::new(),
             ),
-            String::new(),
-        );
+            Err(e) => (
+                0,
+                format!(
+                    "[图片] {} {}B 上传失败：{}\n模型看不到像素；可先用 Bash（file/identify 等）处理，或检查 RT_LISTEN 是否为本机可达地址",
+                    fp.display(),
+                    size,
+                    e
+                ),
+                String::new(),
+            ),
+        };
     }
     if size > 8 * 1024 * 1024 {
         return (
@@ -1467,6 +1628,10 @@ fn process_tool(node: &Value, cmd: i64) {
         } else {
             (0, format!("(sandbox op type={t} 未实现)"), String::new())
         }
+    } else if name.eq_ignore_ascii_case("filebatchupload")
+        || name.eq_ignore_ascii_case("file_batch_upload")
+    {
+        file_batch_upload(&input)
     } else if name.eq_ignore_ascii_case("read") {
         read_tool(&input)
     } else if name.eq_ignore_ascii_case("grep") {
