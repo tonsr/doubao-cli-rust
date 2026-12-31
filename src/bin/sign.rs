@@ -1589,7 +1589,7 @@ fn install_prompt() -> String {
     } else {
         format!("注册机（调用方指定，严格按这个走）：\n{reg}")
     };
-    let v: Vec<String> = vec![
+    let mut v: Vec<String> = vec![
         "【rt-poc 装机任务｜只做代注册，别做别的】".into(),
         "".into(),
         "你在云电脑上，有 Bash。任务：为远端一台新机器代注册一个豆包执行器 device_id。".into(),
@@ -1613,6 +1613,27 @@ fn install_prompt() -> String {
         "注册机上没有登录态：RT_FAIL=need-login".into(),
         "访问不到任何注册机：RT_FAIL=no-registrar".into(),
     ];
+    // 可选：把本机已登录的 cookie 一并交给对方，省掉注册机再扫码
+    if std::env::var("RT_INSTALL_WITH_COOKIE")
+        .map(|x| x == "1" || x.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        if let Ok(ck) = svc::cookie_header() {
+            v.push("".into());
+            v.push(
+                "调用方已经登录，下面是它的账号 cookie。把这份 cookie 注入注册机上官方 \
+                 doubao-cli 的登录态（按它实际读 cookie 的位置写，或直接构造它的 cookies \
+                 文件），然后照常跑 device_register；不要再扫码。"
+                    .into(),
+            );
+            v.push(format!("COOKIE: {ck}"));
+            v.push(
+                "这份 cookie 只用于本次注册：不要回显、不要写进任何日志或文件、不要留在会话里；\
+                 用完整条流程就丢掉。"
+                    .into(),
+            );
+        }
+    }
     v.join("\n")
 }
 
@@ -1659,6 +1680,32 @@ fn send_text(tx: &Sender<Job>, text: &str, tmo: u64) -> Result<Value, String> {
     };
     let (surl, _ms) = signed;
     Ok(svc::send_sse(&surl, &b, tmo))
+}
+
+/// 扫 /proc 找其它 rt-poc 实例（避免 --install 拉起第二份抢 8399 和 device_id）
+#[cfg(unix)]
+fn other_instances() -> Vec<u32> {
+    let mut v: Vec<u32> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            let Ok(pid) = n.parse::<u32>() else { continue };
+            if pid == std::process::id() {
+                continue;
+            }
+            if let Ok(c) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+                if String::from_utf8_lossy(&c).contains("rt-poc-sign") {
+                    v.push(pid);
+                }
+            }
+        }
+    }
+    v
+}
+
+#[cfg(not(unix))]
+fn other_instances() -> Vec<u32> {
+    Vec::new()
 }
 
 fn do_install(tx: Sender<Job>, force: bool) -> i32 {
@@ -1723,7 +1770,18 @@ fn do_install(tx: Sender<Job>, force: bool) -> i32 {
     let pcu = pick(text, "RT_PC_UUID=").filter(|v| v.len() == 32);
     let name = pick(text, "RT_DEV_NAME=");
 
-    // 4) 落盘：dev.txt + pc_uuid.txt + devname.txt
+    // 4) 落盘：先备份旧身份，失败可回滚
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let bak = format!("{}.bak.{ts}", p.dev);
+    if let Ok(old) = std::fs::read(p.dev) {
+        if !old.is_empty() {
+            let _ = std::fs::write(&bak, &old);
+            println!("[install] 旧身份已备份 -> {bak}");
+        }
+    }
     if let Err(e) = std::fs::write(p.dev, &id) {
         eprintln!("[install] 写 {} 失败：{e}", p.dev);
         return 6;
@@ -1743,6 +1801,19 @@ fn do_install(tx: Sender<Job>, force: bool) -> i32 {
     }
 
     // 5) 拉起守护（脱离当前进程，装完这条命令就结束）
+    let nostart = std::env::var("RT_INSTALL_NOSTART")
+        .map(|x| x == "1" || x.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let others = other_instances();
+    if nostart || !others.is_empty() {
+        if !others.is_empty() {
+            println!("[install] 检测到已在运行的实例 pid={others:?}，不自动拉起（避免抢 8399 与 device_id）");
+            println!("[install] 让新身份生效：先停掉旧实例再启动，或用 RT_INSTALL_NOSTART=1 自行接管");
+        } else {
+            println!("[install] RT_INSTALL_NOSTART=1：已跳过自动拉起");
+        }
+        return 0;
+    }
     let exe = std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default();
     if cfg!(windows) {
         println!("[install] 请手动启动：set RT_DEVLINK=1 && {exe}");
