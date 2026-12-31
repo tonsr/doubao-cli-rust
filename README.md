@@ -138,7 +138,7 @@ rt-poc --remove-device <名字|device_id>  # 同上，长参数写法
 | 方法 | 路径 | 请求体 | 说明 |
 |---|---|---|---|
 | POST | `/sign` | `{url, body?}` | 用内嵌 QuickJS 给 URL 补 `a_bogus` 等签名参数，返回签名后的 url 与耗时 |
-| POST | `/send` | `{text, conversation_id?, timeout?=150, async?}` | 签名 + 直连 `/chat/completion` 发一句话。同步回 SSE 结果（含 `sign_ms`/`total_ms`）；`async=true` 立刻回 `202` + tag，用 `/jobs/<tag>` 取结果；空 `conversation_id` 会自动建会话并回填 |
+| POST | `/send` | `{text, conversation_id?, timeout?=150, async?}` | 签名 + 直连 `/chat/completion` 发一句话。同步回 SSE 结果（含 `sign_ms`/`total_ms`）；`async=true` 立刻回 `202` + tag，用 `/jobs/<tag>` 取结果。**`conversation_id` 尽量别留空**：空值会新建会话并回填，但新会话首条消息容易被风控要求人机验证（`verify`），定时脚本应先用 `GET /sessions` 取一个已有 id 存起来复用 |
 | POST | `/chat` | `{text, conversation_id?, timeout?, idle?, progress?}` | 长等待式对话（`progress=true` 时每 3s 刷状态），给本机应用/脚本用 |
 | POST | `/resume` | 同 `/chat` | 续聊同一会话（走 resume 记录） |
 
@@ -262,7 +262,7 @@ docker logs -f rt-poc        # 看到 "WS 已连接" 就成了
 | `remove-device` 报 `710010202 pc_uuid does not match` | 别传 pc_uuid（本工具默认不传） |
 | `invalid peer certificate: UnknownIssuer` | 出口有 TLS 中间人网关（如 `alb-outbound-gateway CA`），设 `RT_CA_FILE=/etc/ssl/certs/ca-certificates.crt` 或网关根证书 |
 | `/sign`、`/send` 报 `{"ok":false,"stage":"sign","err":"init: __signReq missing"}` | 当前构建里的签名 JS 是占位文件：把真实 `bdms-sdk.js`、`entry.js` 放进 `assets/` 后重编（`touch build.rs` 或 `cargo clean -p rt-poc` 强制重跑 build script），`/sign` 才会真的产出 `a_bogus` |
-| `/send` 返回 `detail` 里含 `"type":"verify"` | 签名没问题，是账号/设备被风控要求人机验证；先在官方客户端把这台设备的验证过掉，或换一份 cookie 再试 |
+| `/send` 返回 `detail` 里含 `"type":"verify"` | 基本是 `conversation_id` 传了空值：空值会新建会话，新会话首条消息最容易触发人机验证。先 `GET /sessions` 取一个已有 id 带上再发（实测 `.53` 空 cid → `verify`，带 cid → `200` + 正常回答） |
 
 ## 目录结构
 
