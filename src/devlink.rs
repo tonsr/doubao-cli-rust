@@ -303,9 +303,9 @@ fn ensure_device() {
     } else {
         log("!!! 本地无 dev.txt");
     }
-    // 自造 device_id 能建档案（report_device code 0），但 WS 网关会回
-    // 417 authentication failed —— 网关只认已授权绑定的设备，不认新档案。
-    // 故默认回退到内置可用 device_id；仅在显式要求时尝试注册。
+    // 没有 dev.txt 时的兜底。正常路径是 `--install` 先把 id 落盘再启动。
+    // 自造 id 本身是能上线的（report_device code 0 → launch 换 ak，.53 / Windows 都这么跑的）；
+    // 历史现象里的 417 来自 ck 失效或 apiq 的 fp 与 id 不配套，不是「新档案网关不认」。
     if std::env::var("RT_DEV_AUTOREG").ok().as_deref() == Some("1") {
         let ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -318,7 +318,7 @@ fn ensure_device() {
         let brief: String = r.to_string().chars().take(200).collect();
         if ok_code(&r) {
             record_dev(&newid, "self-register", "RT_DEV_AUTOREG=1 自造 id（dispatch 可能不认）");
-            log(&format!("+++ 注册成功 :: {brief}（注意：WS 可能仍 417）"));
+            log(&format!("+++ 已建档案 :: {brief}"));
         } else {
             log(&format!("!!! 注册失败 :: {brief}"));
         }
@@ -327,7 +327,7 @@ fn ensure_device() {
         return;
     }
     log(&format!(
-        ">>> 回退内置 device_id={FALLBACK_DEV}（自造 id 上不了 WS）"
+        ">>> 没有可用 device_id（回退内置 {FALLBACK_DEV}）；先跑一次 --install 落身份"
     ));
     match std::fs::write(platform::paths().dev, FALLBACK_DEV) {
         Ok(_) => log("+++ 已写回 dev.txt"),

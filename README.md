@@ -30,17 +30,20 @@
           ──► 本地 sh 执行 ──► upload_command_result / upload_tool_call_result
 ```
 
-要点：**设备身份（device_id + fp）必须是服务端真的注册过的**，自己编的 id 能上报成功（`code:0`）但 WS 握手会被回
-`417 authentication failed`。怎么拿到合法身份见 [`docs/device-id.md`](docs/device-id.md)。
+要点：**device_id 不需要预先注册**。服务端没有一道必须走的 `device_register`：第一次 `report_device` 只要带着有效
+`ck.txt`，就会把这个 id 登记进该账号的设备表（`code:0`），紧接着的 `launch` 用同一个 id 换 `ws_access_key_v2`，
+WS 就通了。所以自举只要三样东西，全在本地 —— **一份 ck + 一个 10–20 位纯数字 id + apiq 模板**，`--install` 会
+替你把后两个造好。id 决定“这台机器是谁”，落盘之后就不该再改。细节见 [`docs/device-id.md`](docs/device-id.md)。
 
 ## 快速开始
 
 ```bash
 # 0) 不想自己编就从 Release 下那个整包 rt-poc-<tag>.tar.gz（见「下载」小节）
 
-# 1) 准备凭证目录（从一台已经用官方 CLI 登录过的机器上取，见 docs/device-id.md）
-mkdir -p ~/devlink
-ls ~/devlink    # 需要有 dev.txt / ck.txt / apiq.txt / ua.txt（ak.txt 会自动生成）
+# 1) 一条命令自举身份（不用再从官方 CLI 那台机器上拷凭证）
+#    给法优先级：已有 ck.txt → RT_INSTALL_CK=… → 本机登录 cookie → 什么凭证都没有就在终端打印二维码扫码
+RT_HOME=$HOME ./target/release/rt-poc-sign --install
+ls ~/devlink    # install 写好 dev.txt / apiq.txt / ua.txt / devname.txt；ak.txt 第一次启动时由 launch 下发
 
 # 2) 编译二合一版（devlink + HTTP API，需 C 工具链编内嵌 QuickJS）
 cargo build --release --features sign --bin rt-poc-sign
@@ -80,7 +83,7 @@ rt-poc-sign status      # 看 device_id / api / exec / pid / listen
 |---|---|---|
 | `RT_DEVLINK` | – | `1` 才启动设备执行器（否则只打印用法退出） |
 | `RT_HOME` | Unix `/root`，Windows `%USERPROFILE%`，Android `/data/local/tmp` | 数据根目录，凭证在 `<RT_HOME>/devlink/` |
-| `RT_DEV_AUTOREG` | – | `1` 时允许用 `report_device` 自造 device_id（**仅能建档案，WS 会 417**） |
+| `RT_DEV_AUTOREG` | – | 历史开关，正常用不上：`--install` 本来就造 id。设 `1` 只是在**没有** `dev.txt` 时用 `report_device` 现造一个（`<ms>/7%10` 拼的 16 位），仅适合临时调试 |
 | `RT_SHELL` | `cmd` | Windows 下执行命令用的 shell，可设 `pwsh` |
 | `RT_DOMAINS` | `<RT_HOME>/domains` | 签名服务的 JS 脚本目录 |
 | `RT_COOKIE_FILE` | `<RT_HOME>/doubao-svc/cookies.json` | svc 模块的 cookie 文件 |
@@ -92,15 +95,27 @@ rt-poc-sign status      # 看 device_id / api / exec / pid / listen
 | `RT_DEBUG` | – | `1` 时打印证书加载等调试信息 |
 | `RT_TTS` / `RT_BRIDGE` | – | 签名服务附带的 TTS / 本地 bridge 开关 |
 
+### device_id 从哪来
+
+三条路，**没有一条是“先向服务端申请”**：
+
+1. `--install` 自己造：`rand_id16()` = 纳秒时间戳前 12 位 + 4 位随机尾，形如 `1798713900701234`；
+2. `RT_INSTALL_ID=1234567890123 ./rt-poc --install` 指定，只要 10–20 位纯数字；
+3. 沿用旧身份：`dev.txt` 里已有合法 id 时 `--install` 幂等早退不重造，加 `--force` 才换。
+
+服务端是在第一次 `report_device` 时认识这个 id 的 —— 它把 id 登记进**当前 ck 所属账号**的设备表。所以设备表里
+有几台，取决于你报了几台，不存在“后台偷偷注册”。代价在另一头：**同一个 id 换个 ck 就换了归属**，旧账号里会
+留一条查得到、删不掉的孤儿档案。所以 id 落盘后别再动，撤销用 `remove-device`（撤权不改档，见下节）。
+
 ## 凭证目录文件（`<RT_HOME>/devlink/`）
 
 | 文件 | 必需 | 说明 |
 |---|---|---|
-| `dev.txt` | ✅ | device_id，10–20 位纯数字 |
-| `apiq.txt` | ✅ | 查询串，含 `device_id=`、`fp=verify_<device_id>`、`aid`、`pkg_type`、`pc_version` 等；**换设备时要和 dev.txt 一起改** |
+| `dev.txt` | ✅ | device_id，10–20 位纯数字。`--install` 造好并落盘，之后不再参与任何“注册握手”，只是自报家门 |
+| `apiq.txt` | ✅ | 查询串模板（`device_platform` / `aid` / `pkg_type` / `chromium_version` …）。里面的 `device_id=`、`fp=verify_<id>` 在运行时被 `dev.txt` 覆盖，`os` / `os_version` / `os_arch` 也按本机真实值覆盖 —— 模板写错不会带到服务端 |
 | `ck.txt` | ✅ | 账号级 cookie（`sessionid`/`sid_tt`/`sid_guard`…），一份可配多个 device_id |
-| `ua.txt` | ✅ | `doubao-cli/2.42.1 (linux; aarch64)` 之类 |
-| `ak.txt` | 自动 | `ws_access_key_v2`，启动时由 `launch` 下发并落盘 |
+| `ua.txt` | ✅ | `doubao-cli/2.42.1 (linux; aarch64)` / `(android; armv7)` 之类，`--install` 按本机自动生成 |
+| `ak.txt` | 自动 | `ws_access_key_v2`（32 位 hex），由 `launch` 下发并落盘；下次启动先复用、再调一次 `launch` 对齐（防轮换） |
 | `devname.txt` | 建议 | 客户端里显示的设备名；缺省用 `/etc/hostname` |
 | `pc_uuid.txt` | 可选 | 设备指纹，服务端不强制 |
 | `devlink.log` | 自动 | 运行日志 |
@@ -241,8 +256,12 @@ curl -L -O "https://github.com/tonsr/doubao-cli-rust/releases/download/$TAG/rt-p
 curl -L -O "https://github.com/tonsr/doubao-cli-rust/releases/download/$TAG/rt-poc-$TAG.tar.gz"
 tar xzf "rt-poc-$TAG.tar.gz" && cd "rt-poc-$TAG"
 
-RT_HOME=/opt/rt-poc ./rt-poc --install   # 没 ck 时终端直接打印登录二维码
+RT_HOME=/opt/rt-poc ./rt-poc --install   # 有 ck/cookie 直接自举；什么凭证都没有才在终端打印二维码
 ```
+
+> `--install` 取 ck 的顺序：已有 `devlink/ck.txt` → `RT_INSTALL_CK=…` → 本机登录 cookie。**纯执行器构建**（不链
+> QuickJS）拿到本机 cookie 就直接当 ck 用；带内嵌 QuickJS 的构建默认会先去“云电脑代产一份干净的 ck”，失败自动
+> 回落本机 cookie，不想走那条路就设 `RT_INSTALL_SKIP_CLOUD=1`。`ak.txt` 跟这条路无关 —— 它永远是本机 `launch` 换的。
 
 > `--install` / `--login` / `qr` / `sessions` / `history` / `devices` / `run` / `--help` 在 **`rt-poc*` 每一份里都有**（纯 cookie + 终端渲染，不需要 QuickJS，Windows 也有）。`rt-poc-sign*` 在此基础上多 `send`、`api on|off`、`exec on|off`、`status`，以及本地 HTTP API（`/sign` `/send` `/sessions` `/history` `/health`）。
 
@@ -257,6 +276,7 @@ RT_HOME=/opt/rt-poc ./rt-poc --install   # 没 ck 时终端直接打印登录二
 | linux x86_64 / aarch64 | `cargo build --release` | 首选 |
 | linux x86_64 musl | `--target x86_64-unknown-linux-musl` | 静态二进制，适合丢进任意发行版 |
 | linux armv7 | `--target armv7-unknown-linux-musleabihf` | 需要 `gcc-arm-linux-gnueabihf` |
+| android armv7 | `--target armv7-linux-androideabi`（NDK r25c clang） | TV 盒子（如 E900V22C / Android 9）。上报走 `android` 分支：`os=android`、版本取 `getprop ro.build.version.release`、`os_arch=armv7` |
 | macOS x86_64 / arm64 | 原生 `cargo build` | 可用，`malloc_trim` 自动跳过 |
 | Windows x86_64 (msvc) | `cargo build --release --bin rt-poc` | 子集执行器：`--install`/`--login`/`qr`/`sessions`/`history`；命令走 `cmd /C` |
 | Windows x86_64（sign 版） | msvc + `clang-cl` | `cargo build --release --bin rt-poc-sign --features sign`：`build.rs` 调 `qjs-build-clangcl.bat`（需要 VS2022 `vcvars64` + `clang-cl`）编出 `libqjs.lib`。产物与 msvc 本体同族，可正常跑；mingw 交叉编的 PE 版在本机会启动即 `0xC0000005`，已弃用 |
@@ -304,7 +324,7 @@ STS 在进程内缓存 50 分钟，`/upload` 连续调用不会重复签。
 
 | 现象 | 原因 |
 |---|---|
-| `WS 连接失败: 417` | device_id 不是真注册的，或 `apiq.txt` 里的 `fp` 和 `dev.txt` 不配套 |
+| `WS 连接失败: 417` | 九成是 ck 过期；其次 `apiq.txt` 里的 `fp`/`device_id` 和 `dev.txt` 不配套（运行时本来会覆盖，除非手工改坏了 `apiq.txt`）；再就是这个 id 还没在本账号下报过档 —— 先跑一次 `--install` 让它 `report_device` 一次 |
 | WS 连上 5 秒就断、循环重连 | Android 上 `EAGAIN` 没被识别（bionic 文案是 `Try again`） |
 | 客户端里显示离线但命令能进来 | 缺周期 `report_device`（本仓库已内置 30s 上报） |
 | 有日志但 `launch` 没回 key | cookie 过期，重新登录过账号 |
@@ -335,7 +355,8 @@ src/bin/sign.rs  内嵌 QuickJS 签名服务（sign 特性）
 ## 合规与边界
 
 - 仓库不含任何真实设备身份、cookie、`ws_access_key`，也不含豆包前端签名 JS。
-- 设备注册走官方 CLI，本仓库不实现、不绕过注册风控。
+- 本仓库不实现官方 `device_register`（那条路要 `x-argus` 签名）：设备身份由本机自己持有（`dev.txt`），经
+  `report_device` 登记进 cookie 所属账号。全程只是“报一台自己的机器”，不做批量造号、不做账号共享。
 - 仅用于自己账号下的自有设备；不要拿去做批量注册或账号共享。
 
 ## 让豆包自己把这个流程装上（推荐）
@@ -348,7 +369,7 @@ src/bin/sign.rs  内嵌 QuickJS 签名服务（sign 特性）
 
 > 装一台 rt-poc 设备
 
-技能就地走完，不切环境、不需要云电脑：问一句目标机系统/架构 → 有现成凭证就直接复用，没有才扫码一次 → 回一条能复制粘贴的安装命令。
+技能就地走完，不切环境：问一句目标机系统/架构 → 有现成凭证就直接复用，没有才扫码一次 → 回一条能复制粘贴的安装命令。
 
 把那条命令复制到任意目标机器上跑（Linux aarch64 / Android armv7），跑完豆包客户端设备列表里就多一台能执行命令的设备。
 
