@@ -713,7 +713,7 @@ fn file_batch_upload(input: &Value) -> (i32, String, String) {
     (
         0,
         format!(
-            "已上传 {} 个文件，直链可直接粘贴引用或下载：\n{}\n__RT_IMGS__{}",
+            "已上传 {} 个文件，直链可直接粘贴引用或下载：\n{}\n给用户看这些图时，每张都用 <RichMediaCard>{{\"refs\":[\"<该图直链>\"]}}</RichMediaCard> 引用，不要贴裸链接（裸链会被渲染成文件链接卡）。\n__RT_IMGS__{}",
             ok.len(),
             lines.join("\n"),
             json!(ok)
@@ -749,7 +749,7 @@ fn content_of(text: &str, imgs: &[Value]) -> Value {
     for im in imgs {
         arr.push(json!({
             "type": "image",
-            "uri": im.get("uri").cloned().unwrap_or(json!("")),
+            "uri": im.get("tos_uri").or_else(|| im.get("uri")).cloned().unwrap_or(json!("")),
             "mimeType": im.get("mimeType").cloned().unwrap_or(json!("")),
             "path": im.get("path").cloned().unwrap_or(json!("")),
             "width": im.get("width").cloned().unwrap_or(json!(0)),
@@ -793,11 +793,12 @@ fn read_tool(input: &Value) -> (i32, String, String) {
                 (
                     0,
                     format!(
-                        "[图片] {} {}B 已上传\n直链（可直接粘贴引用或下载）：{}\nImageX uri：{}\n__RT_IMG__{}",
+                        "[图片] {} {}B 已上传\n直链（可直接粘贴引用或下载）：{}\nImageX uri：{}\n给用户看这张图时，用 <RichMediaCard>{{\"refs\":[\"{}\"]}}</RichMediaCard> 包住直链展示，不要贴裸链接（裸链会被渲染成文件链接卡）。\n__RT_IMG__{}",
                         fp.display(),
                         size,
                         link,
                         tos,
+                        link,
                         v
                     ),
                     String::new(),
