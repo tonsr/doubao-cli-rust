@@ -34,7 +34,9 @@ fn prepare_assets(out: &Path) {
             let _ = std::fs::write(&dst, stub);
         }
     }
-    println!("cargo:rerun-if-changed=assets");
+    // 目录级 rerun-if-changed 只在增删文件时生效，改内容(覆盖)不会触发重建，故逐文件声明
+    println!("cargo:rerun-if-changed=assets/entry.js");
+    println!("cargo:rerun-if-changed=assets/bdms-sdk.js");
 }
 
 fn build_qjs() {

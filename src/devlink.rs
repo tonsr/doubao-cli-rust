@@ -447,6 +447,7 @@ fn upload_result(tcid: &str, name: &str, out: &str, err: &str, rc: i32, cmd: i64
         }
         text.push_str(err);
     }
+    let (text, imgs) = split_imgs(&text);
     let text = text.chars().take(20000).collect::<String>();
     if cmd == 6003 {
         let mut cr = json!({"id": tcid, "code": if rc == 0 {0} else {1}});
@@ -471,7 +472,7 @@ fn upload_result(tcid: &str, name: &str, out: &str, err: &str, rc: i32, cmd: i64
         "id": tcid,
         "name": if name.is_empty() {"Bash"} else {name},
         "tool_call_id": tcid,
-        "content": [{"type": "text", "text": text}],
+        "content": content_of(&text, &imgs),
         "is_skip": false,
         "exit_code": rc,
         "is_error": rc != 0
@@ -596,6 +597,157 @@ fn resolve_path(p: &str) -> std::path::PathBuf {
     }
 }
 
+fn api_base() -> Result<String, String> {
+    let listen = std::env::var("RT_LISTEN").unwrap_or_else(|_| "127.0.0.1:8399".to_string());
+    if listen.trim().is_empty() || listen == "off" || listen == "0" {
+        return Err("本机 HTTP API 未开启（RT_LISTEN=off）".to_string());
+    }
+    Ok(listen)
+}
+
+fn api_json(pathname: &str, body: &str, timeout_s: u64) -> Result<Value, String> {
+    let base = api_base()?;
+    let url = format!("http://{base}{pathname}");
+    let out = std::process::Command::new("curl")
+        .arg("-s")
+        .arg("-m")
+        .arg(timeout_s.to_string())
+        .arg("-X")
+        .arg("POST")
+        .arg("-H")
+        .arg("Content-Type: application/json")
+        .arg("--data-binary")
+        .arg(body)
+        .arg(&url)
+        .output()
+        .map_err(|e| format!("curl 起不来: {e}"))?;
+    let t = String::from_utf8_lossy(&out.stdout).to_string();
+    serde_json::from_str::<Value>(&t)
+        .map_err(|e| format!("解析失败 {e}: {}", t.chars().take(200).collect::<String>()))
+}
+
+fn mime_of(fp: &std::path::Path) -> String {
+    match fp
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+/// 先 /upload 走 ImageX 全链路拿内部 uri，再 /file_url 换可访问的签名直链
+fn upload_and_link(fp: &std::path::Path) -> Result<Value, String> {
+    let p = fp.to_string_lossy().to_string();
+    let up = api_json("/upload", &json!({"path": p}).to_string(), 120)?;
+    if up.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return Err(format!(
+            "上传失败: {}",
+            up.to_string().chars().take(200).collect::<String>()
+        ));
+    }
+    let uri = up.get("uri").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let mut url = String::new();
+    if !uri.is_empty() {
+        if let Ok(fv) = api_json("/file_url", &json!({"uri": uri.clone()}).to_string(), 60) {
+            url = fv.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        }
+    }
+    Ok(json!({
+        "uri": if url.is_empty() { uri.clone() } else { url },
+        "tos_uri": uri,
+        "mimeType": mime_of(fp),
+        "path": p,
+        "width": up.get("width").cloned().unwrap_or(json!(0)),
+        "height": up.get("height").cloned().unwrap_or(json!(0)),
+        "identifier": up.get("identifier").cloned().unwrap_or(json!("")),
+        "bytes": up.get("size").cloned().unwrap_or(json!(0))
+    }))
+}
+
+fn file_batch_upload(input: &Value) -> (i32, String, String) {
+    let list: Vec<String> = input
+        .get("path_list")
+        .or_else(|| input.get("pathList"))
+        .or_else(|| input.get("files"))
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| {
+                    x.as_str().map(|s| s.to_string()).or_else(|| {
+                        x.get("path").and_then(|p| p.as_str()).map(|s| s.to_string())
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if list.is_empty() {
+        return (1, String::new(), "FileBatchUpload: 缺 path_list".to_string());
+    }
+    let mut ok: Vec<Value> = Vec::new();
+    let mut errs: Vec<String> = Vec::new();
+    for p in list {
+        match upload_and_link(std::path::Path::new(&p)) {
+            Ok(v) => ok.push(v),
+            Err(e) => errs.push(format!("{p}: {e}")),
+        }
+    }
+    if ok.is_empty() {
+        return (1, String::new(), errs.join("; "));
+    }
+    (
+        0,
+        format!("已上传 {} 个文件\n__RT_IMGS__{}", ok.len(), json!(ok)),
+        errs.join("; "),
+    )
+}
+
+/// 把 out 里的图片标记行摘出来，正文与图片分开
+fn split_imgs(out: &str) -> (String, Vec<Value>) {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut imgs: Vec<Value> = Vec::new();
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("__RT_IMG__") {
+            if let Ok(v) = serde_json::from_str::<Value>(rest) {
+                imgs.push(v);
+                continue;
+            }
+        }
+        if let Some(rest) = line.strip_prefix("__RT_IMGS__") {
+            if let Ok(Value::Array(a)) = serde_json::from_str::<Value>(rest) {
+                imgs.extend(a);
+                continue;
+            }
+        }
+        kept.push(line);
+    }
+    (kept.join("\n"), imgs)
+}
+
+fn content_of(text: &str, imgs: &[Value]) -> Value {
+    let mut arr: Vec<Value> = vec![json!({"type": "text", "text": text})];
+    for im in imgs {
+        arr.push(json!({
+            "type": "image",
+            "uri": im.get("uri").cloned().unwrap_or(json!("")),
+            "mimeType": im.get("mimeType").cloned().unwrap_or(json!("")),
+            "path": im.get("path").cloned().unwrap_or(json!("")),
+            "width": im.get("width").cloned().unwrap_or(json!(0)),
+            "height": im.get("height").cloned().unwrap_or(json!(0))
+        }));
+    }
+    Value::Array(arr)
+}
+
 fn read_tool(input: &Value) -> (i32, String, String) {
     let raw = arg_str(input, &["file_path", "filePath", "path", "file"]);
     if raw.is_empty() {
@@ -623,15 +775,24 @@ fn read_tool(input: &Value) -> (i32, String, String) {
         ext.as_str(),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "heic"
     ) {
-        return (
-            0,
-            format!(
-                "[图片] {} {}B —— 本执行器还没有图片上传通道（FileBatchUpload 未实现），模型看不到像素；先用 Bash（file/identify 等）处理，或等上传链路补齐",
-                fp.display(),
-                size
+        return match upload_and_link(&fp) {
+            Ok(v) => (
+                0,
+                format!("[图片] {} {}B 已上传
+__RT_IMG__{}", fp.display(), size, v),
+                String::new(),
             ),
-            String::new(),
-        );
+            Err(e) => (
+                0,
+                format!(
+                    "[图片] {} {}B 上传失败：{}\n模型看不到像素；可先用 Bash（file/identify 等）处理，或检查 RT_LISTEN 是否为本机可达地址",
+                    fp.display(),
+                    size,
+                    e
+                ),
+                String::new(),
+            ),
+        };
     }
     if size > 8 * 1024 * 1024 {
         return (
@@ -831,7 +992,7 @@ fn grep_via_bin(
     if a > 0 {
         cmd.arg(format!("-A{a}"));
     }
-    cmd.arg("-e").arg(pat).arg(base);
+    cmd.arg("-E").arg(pat).arg(base);
     cmd.current_dir(platform::home());
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(so))
@@ -1019,6 +1180,308 @@ fn grep_fallback(
     (0, out, String::new())
 }
 
+
+// ---- Write / Edit / Glob：补齐官方本地工具集 ----
+fn write_file_tool(input: &Value) -> (i32, String, String) {
+    let p = arg_str(input, &["file_path", "filePath", "path"]);
+    if p.is_empty() {
+        return (1, String::new(), "缺少 file_path".to_string());
+    }
+    // content 不走 arg_str（会被 trim，破坏缩进/换行）
+    let content = input
+        .get("content")
+        .or_else(|| input.get("text"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let abs = resolve_path(&p);
+    if let Some(d) = abs.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    match std::fs::write(&abs, content.as_bytes()) {
+        Ok(_) => (
+            0,
+            format!("Wrote {} bytes to {}", content.as_bytes().len(), abs.display()),
+            String::new(),
+        ),
+        Err(e) => (1, String::new(), format!("写入失败 {}: {e}", abs.display())),
+    }
+}
+
+fn edit_file_tool(input: &Value) -> (i32, String, String) {
+    let p = arg_str(input, &["file_path", "filePath", "path"]);
+    if p.is_empty() {
+        return (1, String::new(), "缺少 file_path".to_string());
+    }
+    let old = input
+        .get("old_string")
+        .or_else(|| input.get("oldString"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let new = input
+        .get("new_string")
+        .or_else(|| input.get("newString"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    if old.is_empty() {
+        return (1, String::new(), "缺少 old_string".to_string());
+    }
+    let all = arg_bool(input, &["replace_all", "replaceAll"]);
+    let abs = resolve_path(&p);
+    let txt = match std::fs::read_to_string(&abs) {
+        Ok(t) => t,
+        Err(e) => return (1, String::new(), format!("读取失败 {}: {e}", abs.display())),
+    };
+    let n = txt.matches(old.as_str()).count();
+    if n == 0 {
+        return (
+            1,
+            String::new(),
+            "未找到 old_string（先用 Read 确认原文，注意空格与换行）".to_string(),
+        );
+    }
+    if n > 1 && !all {
+        return (
+            1,
+            String::new(),
+            format!("old_string 出现 {n} 次不唯一；补充上下文或置 replace_all=true"),
+        );
+    }
+    let out = if all {
+        txt.replace(old.as_str(), new.as_str())
+    } else {
+        txt.replacen(old.as_str(), new.as_str(), 1)
+    };
+    if let Err(e) = std::fs::write(&abs, out.as_bytes()) {
+        return (1, String::new(), format!("写入失败: {e}"));
+    }
+    (
+        0,
+        format!("Edited {} ({} 处)", abs.display(), if all { n } else { 1 }),
+        String::new(),
+    )
+}
+
+fn glob_tool(input: &Value) -> (i32, String, String) {
+    let pat = arg_str(input, &["pattern", "glob"]);
+    if pat.is_empty() {
+        return (1, String::new(), "缺少 pattern".to_string());
+    }
+    let base = match arg_str(input, &["path", "dir", "root"]) {
+        s if s.is_empty() => resolve_path("."),
+        s => resolve_path(&s),
+    };
+    let mut hits: Vec<(u64, String)> = Vec::new();
+    walk_glob(&base, &pat, &mut hits, 0);
+    if hits.is_empty() {
+        return (0, format!("(无匹配: {pat} @ {})", base.display()), String::new());
+    }
+    hits.sort_by(|x, y| y.0.cmp(&x.0));
+    let total = hits.len();
+    let mut out = String::new();
+    for (_, p) in hits.iter().take(200) {
+        out.push_str(p);
+        out.push('\n');
+    }
+    if total > 200 {
+        out.push_str(&format!("[另有 {} 个未列出]", total - 200));
+    }
+    (0, out, String::new())
+}
+
+fn walk_glob(dir: &std::path::Path, pat: &str, out: &mut Vec<(u64, String)>, depth: usize) {
+    if depth > 12 || out.len() > 4000 {
+        return;
+    }
+    let rd = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.')
+            || name == "node_modules"
+            || name == "target"
+            || name == "build"
+            || name == "__pycache__"
+        {
+            continue;
+        }
+        let p = e.path();
+        let ft = match e.file_type() {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        if ft.is_dir() {
+            walk_glob(&p, pat, out, depth + 1);
+        } else {
+            let ps = p.to_string_lossy().to_string();
+            if glob_pass(pat, &ps) {
+                let mt = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                out.push((mt, ps));
+            }
+        }
+    }
+}
+
+
+// ---- 后台任务：Bash run_in_background + TaskOutput / TaskStop ----
+#[derive(Clone)]
+struct BgTask {
+    pid: i32,
+    log: String,
+    cmd: String,
+}
+static BGT: OnceLock<Mutex<HashMap<String, BgTask>>> = OnceLock::new();
+
+fn bg_map() -> &'static Mutex<HashMap<String, BgTask>> {
+    BGT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn bg_dir() -> std::path::PathBuf {
+    let d = std::path::PathBuf::from(platform::paths().home).join("rtpoc-bg");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn bg_start(cmdline: &str) -> (i32, String, String) {
+    let d = bg_dir();
+    let ts = now_secs();
+    let script = d.join(format!("task-{ts}.sh"));
+    let logf = d.join(format!("task-{ts}.log"));
+    let body = format!("#!/bin/sh\n{cmdline}\nprintf '\\n[BG_EXIT=%d]\\n' $?\n");
+    if let Err(e) = std::fs::write(&script, body.as_bytes()) {
+        return (1, String::new(), format!("写启停脚本失败: {e}"));
+    }
+    let f = match std::fs::File::create(&logf) {
+        Ok(f) => f,
+        Err(e) => return (1, String::new(), format!("建日志失败: {e}")),
+    };
+    let f2 = match f.try_clone() {
+        Ok(x) => x,
+        Err(_) => return (1, String::new(), "日志句柄复制失败".to_string()),
+    };
+    let mut c = std::process::Command::new("setsid");
+    c.arg("sh").arg(&script);
+    c.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(f))
+        .stderr(std::process::Stdio::from(f2));
+    match c.spawn() {
+        Ok(ch) => {
+            let pid = ch.id() as i32;
+            let tid = pid.to_string();
+            bg_map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    tid.clone(),
+                    BgTask {
+                        pid,
+                        log: logf.to_string_lossy().to_string(),
+                        cmd: cmdline.chars().take(200).collect(),
+                    },
+                );
+            (
+                0,
+                format!(
+                    "backgroundTaskId: {tid}\nlog: {}\nTaskOutput(task_id=\"{tid}\") 读输出，TaskStop(task_id=\"{tid}\") 停止",
+                    logf.display()
+                ),
+                String::new(),
+            )
+        }
+        Err(e) => (1, String::new(), format!("后台启动失败: {e}")),
+    }
+}
+
+fn bg_read_all(log: &str, cap: usize) -> String {
+    let t = std::fs::read_to_string(log).unwrap_or_default();
+    let n = t.chars().count();
+    if n <= cap {
+        t
+    } else {
+        t.chars().skip(n - cap).collect()
+    }
+}
+
+fn taskoutput_tool(input: &Value) -> (i32, String, String) {
+    let tid = arg_str(input, &["task_id", "taskId", "id", "pid"]);
+    if tid.is_empty() {
+        return (1, String::new(), "缺少 task_id".to_string());
+    }
+    let block = arg_bool(input, &["block"]);
+    let mut ms = arg_num(input, &["timeout", "timeout_ms", "timeoutMs"]).unwrap_or(30000);
+    if ms < 0 {
+        ms = 0;
+    }
+    if ms > 120000 {
+        ms = 120000;
+    }
+    let (log, known) = {
+        let g = bg_map().lock().unwrap_or_else(|e| e.into_inner());
+        match g.get(&tid) {
+            Some(t) => (t.log.clone(), true),
+            None => (
+                bg_dir().join(format!("task-{tid}.log")).to_string_lossy().to_string(),
+                false,
+            ),
+        }
+    };
+    let deadline = now_secs() + ((ms as u64) / 1000);
+    loop {
+        let body = bg_read_all(&log, 17000);
+        let done = body.contains("[BG_EXIT=");
+        if done || !block || now_secs() >= deadline {
+            let mut out = body;
+            if !done {
+                out.push_str(&format!("\n[仍在运行: task_id={tid}]"));
+            }
+            if !known {
+                out.push_str(&format!("\n[未登记该 task_id，按 {log} 读取]"));
+            }
+            return (0, out, String::new());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn taskstop_tool(input: &Value) -> (i32, String, String) {
+    let tid = arg_str(input, &["task_id", "taskId", "id", "pid"]);
+    if tid.is_empty() {
+        return (1, String::new(), "缺少 task_id".to_string());
+    }
+    let pid = match bg_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&tid)
+        .map(|t| t.pid)
+    {
+        Some(p) => p,
+        None => tid.parse::<i32>().unwrap_or(0),
+    };
+    if pid <= 0 {
+        return (1, String::new(), format!("无法解析 task_id={tid} 的 pid"));
+    }
+    run_sh(&format!(
+        "kill -TERM -{pid} 2>/dev/null || kill -TERM {pid} 2>/dev/null; sleep 1; (kill -0 {pid} 2>/dev/null && kill -KILL {pid} 2>/dev/null); echo stopped pid={pid}"
+    ))
+}
+
 fn process_tool(node: &Value, cmd: i64) {
     let name = node.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let tcid = node
@@ -1055,11 +1518,25 @@ fn process_tool(node: &Value, cmd: i64) {
         .unwrap_or("")
         .to_string();
     log(&format!(
-        "### TOOL name={name:?} tcid={tcid:?} cmd={}",
-        cmdline.chars().take(200).collect::<String>()
+        "### TOOL name={name:?} tcid={tcid:?} cmd={} input={}",
+        cmdline.chars().take(200).collect::<String>(),
+        serde_json::to_string(&input)
+            .unwrap_or_default()
+            .chars()
+            .take(800)
+            .collect::<String>()
+            .replace('\n', " ")
     ));
-    let (rc, out, err) = if !cmdline.is_empty() {
-        run_sh(&cmdline)
+    let (rc, out, err) = if name.eq_ignore_ascii_case("taskoutput") {
+        taskoutput_tool(&input)
+    } else if name.eq_ignore_ascii_case("taskstop") {
+        taskstop_tool(&input)
+    } else if !cmdline.is_empty() {
+        if arg_bool(&input, &["run_in_background", "runInBackground"]) {
+            bg_start(&cmdline)
+        } else {
+            run_sh(&cmdline)
+        }
     } else if name == "local.workspace.apply" {
         let raw = input
             .get("workspace")
@@ -1151,10 +1628,20 @@ fn process_tool(node: &Value, cmd: i64) {
         } else {
             (0, format!("(sandbox op type={t} 未实现)"), String::new())
         }
+    } else if name.eq_ignore_ascii_case("filebatchupload")
+        || name.eq_ignore_ascii_case("file_batch_upload")
+    {
+        file_batch_upload(&input)
     } else if name.eq_ignore_ascii_case("read") {
         read_tool(&input)
     } else if name.eq_ignore_ascii_case("grep") {
         grep_tool(&input)
+    } else if name.eq_ignore_ascii_case("write") {
+        write_file_tool(&input)
+    } else if name.eq_ignore_ascii_case("edit") {
+        edit_file_tool(&input)
+    } else if name.eq_ignore_ascii_case("glob") {
+        glob_tool(&input)
     } else {
         (0, format!("(unsupported tool: {name})"), String::new())
     };

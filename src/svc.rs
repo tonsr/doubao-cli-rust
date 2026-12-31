@@ -85,6 +85,14 @@ pub fn prehandle_url(tab: &str) -> String {
 }
 
 /// 附件的 identifier 必须在 pre_handle 与 chat/completion 里用同一个值，服务端才认领
+pub fn file_url_url(tab: &str) -> String {
+    format!("https://www.doubao.com/alice/message/get_file_url?{}", web_qs(tab))
+}
+
+pub fn file_url_body(uri: &str) -> String {
+    json!({"uris": [uri], "type": "image"}).to_string()
+}
+
 pub fn prehandle_body(
     name: &str,
     uri: &str,

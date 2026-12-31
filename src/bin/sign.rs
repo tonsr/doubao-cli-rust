@@ -1391,6 +1391,67 @@ Cache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
         return;
     }
 
+    if is_post && path.starts_with("/file_url") {
+        let req: Value = match serde_json::from_slice::<Value>(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": format!("bad json: {e}")}));
+                return;
+            }
+        };
+        let uri = req.get("uri").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if uri.is_empty() {
+            respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": "missing uri"}));
+            return;
+        }
+        let cookie = match svc::cookie_header() {
+            Ok(c) => c,
+            Err(e) => {
+                respond(&mut stream, "500 Internal Server Error", &json!({"ok": false, "stage": "cookie", "err": e}));
+                return;
+            }
+        };
+        let u = svc::file_url_url(&svc::uuid4());
+        let b = svc::file_url_body(&uri);
+        let (rtx, rrx) = mpsc::channel();
+        if tx.send(Job { req: svc::sign_payload(&u, &b, &cookie), resp: rtx }).is_err() {
+            respond(&mut stream, "500 Internal Server Error", &json!({"ok": false, "err": "js thread gone"}));
+            return;
+        }
+        match rrx.recv_timeout(Duration::from_secs(60)) {
+            Ok(Ok((out, _ms))) => {
+                let v: Value = serde_json::from_str(&out).unwrap_or(json!({}));
+                let surl = v.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if !surl.contains("a_bogus=") {
+                    respond(&mut stream, "200 OK", &json!({"ok": false, "err": "sign failed", "raw": out.chars().take(200).collect::<String>()}));
+                    return;
+                }
+                let hdrs: Vec<(String, String)> = vec![
+                    ("Content-Type".to_string(), "application/json".to_string()),
+                    ("Cookie".to_string(), cookie.clone()),
+                    ("User-Agent".to_string(), svc::UA.to_string()),
+                    ("Referer".to_string(), "https://www.doubao.com/chat/".to_string()),
+                    ("agw-js-conv".to_string(), "str".to_string()),
+                ];
+                match imgup::curl(&surl, "POST", &hdrs, Some(b.as_bytes()), 30) {
+                    Ok((_c, t)) => {
+                        let r: Value = serde_json::from_str(&t).unwrap_or(json!({}));
+                        let main = r.pointer("/data/file_urls/0/main_url").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        if main.is_empty() {
+                            respond(&mut stream, "200 OK", &json!({"ok": false, "err": "no main_url", "raw": t.chars().take(300).collect::<String>()}));
+                        } else {
+                            respond(&mut stream, "200 OK", &json!({"ok": true, "uri": uri, "url": main}));
+                        }
+                    }
+                    Err(e) => respond(&mut stream, "200 OK", &json!({"ok": false, "err": e})),
+                }
+            }
+            Ok(Err(e)) => respond(&mut stream, "500 Internal Server Error", &json!({"ok": false, "stage": "sign", "err": e})),
+            Err(_) => respond(&mut stream, "504 Gateway Timeout", &json!({"ok": false, "err": "sign timeout"})),
+        }
+        return;
+    }
+
     if is_post && path.starts_with("/sign") {
         let req: Value = match serde_json::from_slice::<Value>(&body) {
             Ok(v) => v,
