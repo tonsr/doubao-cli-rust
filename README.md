@@ -197,17 +197,18 @@ rt-poc-sign status       # device_id / api / exec / pid / listen / dir
 没实现的工具名回 `(unsupported tool: X)`；日志里 `### TOOL name="X" ... input={…}` 会打出下发的参数，
 照着补就行。
 
-## 一个进程，两种 bin target
+## 两个 bin target：一个子集，一个超集
 
 | 二进制 | 包含 | 用途 |
 |---|---|---|
-| `rt-poc` | devlink 执行器 + `--install` / `--login` / `qr` | **主程序，全平台**（Windows / musl 也只有它，安装和扫码都能用） |
-| `rt-poc-sign` | 上面全部 + 本地 HTTP API + QuickJS 签名 + `send` | Linux / macOS / **Windows（mingw 交叉编）** 都能出；需 C 工具链编 QuickJS |
+| `rt-poc` | devlink 执行器 + `--install` / `--login` / `qr` / `devices` / `run` / `sessions` / `history` | 子集，**不链 QuickJS**（1.4 MB），给编不了 JS 引擎的架构兜底 |
+| `rt-poc-sign` | `rt-poc` 的全部子命令 + `send` / `api` / `exec` / `status` + 本地 HTTP API + QuickJS 签名 | **超集（2.5 MB），推荐只下这一个**：一个 exe 既能跑设备执行，又能算 a_bogus 发消息 |
 
-`--install` / `--login` / `qr` **两个 bin 都有**；`sessions` / `history` 走纯 cookie、**本体 `rt-poc` 就能用**（含 Windows），不需要 QuickJS。
+两个 bin 共用同一份子命令分发（`src/cli.rs`），所以 `--help` 在谁身上都有效；`rt-poc-sign --help` 会多打出发消息、HTTP 端点、环境变量三段。
 
-签名用的豆包前端 JS 是第三方产物，仓库里只放 AES 密文 `assets/private.enc`（密钥在 CI secret `ASSETS_KEY`）；本地要用真签名就把 `bdms-sdk.js`、`entry.js` 放进 `assets/` 再编，没有时 `build.rs` 会写占位文件。
-单纯做设备保活用 `rt-poc` 就够，`rt-poc-sign` 加 `RT_API=0` 起也是同样的行为。
+多出来的 1.1 MB 全是 `libqjs` 的目标码，不是常驻内存——QuickJS 只在每次 `/sign` 时跑 20 ms 就释放。拆两个的唯一理由是给没有 C 工具链、或磁盘极小的目标省下 JS 引擎。
+
+签名用的豆包前端 JS（`bdms-sdk.js`、`entry.js`）不进仓库，运行时优先读 `<RT_HOME>/domains/`（`RT_DOMAINS` 可覆盖），读不到才用编译期内嵌，两个都缺时 `/sign` 返回 503 并提示把 js 放到哪个目录。
 
 ### 下载（GitHub Release）
 
@@ -243,7 +244,8 @@ tar xzf "rt-poc-$TAG.tar.gz" && cd "rt-poc-$TAG"
 RT_HOME=/opt/rt-poc ./rt-poc --install   # 没 ck 时终端直接打印登录二维码
 ```
 
-> `--install` / `--login` / `qr` / `sessions` / `history` 在 **`rt-poc*` 每一份里都有**（纯 cookie + 终端渲染，不需要 QuickJS，Windows 也有）。`rt-poc-sign*` 多的是本地 HTTP API、`/sign`、`/send`、`api on|off`、`status`。
+> `--install` / `--login` / `qr` / `sessions` / `history` / `devices` / `run` / `--help` 在 **`rt-poc*` 每一份里都有**（纯 cookie + 终端渲染，不需要 QuickJS，Windows 也有）。`rt-poc-sign*` 在此基础上多 `send`、`api on|off`、`exec on|off`、`status`，以及本地 HTTP API（`/sign` `/send` `/sessions` `/history` `/health`）。
+
 
 > **签名 JS 不再必须内嵌**：运行时优先读 `<RT_HOME>/domains/bdms-sdk.js` 与 `entry.js`（`RT_DOMAINS` 可覆盖），读不到才用编译期内嵌。所以预编译的 `rt-poc-sign*`（含 Windows 版）下载后把两个 js 丢进 `domains/` 就生效，`/sign`、`/send` 立刻可用，不用重编。
 > 想连内嵌一次到位：把文件放进 `assets/` 再 `cargo build --features sign`；`assets/` 缺席时 build.rs 写占位，`/sign` 报 `__signReq missing`，日志会打印"缺 bdms-sdk.js … 放到 <RT_HOME>/domains"。
@@ -256,7 +258,7 @@ RT_HOME=/opt/rt-poc ./rt-poc --install   # 没 ck 时终端直接打印登录二
 | linux x86_64 musl | `--target x86_64-unknown-linux-musl` | 静态二进制，适合丢进任意发行版 |
 | linux armv7 | `--target armv7-unknown-linux-musleabihf` | 需要 `gcc-arm-linux-gnueabihf` |
 | macOS x86_64 / arm64 | 原生 `cargo build` | 可用，`malloc_trim` 自动跳过 |
-| Windows x86_64 (msvc) | `cargo build --release --bin rt-poc` | 执行器 + `--install`/`--login`/`qr` + `sessions`/`history`；命令走 `cmd /C` |
+| Windows x86_64 (msvc) | `cargo build --release --bin rt-poc` | 子集执行器：`--install`/`--login`/`qr`/`sessions`/`history`；命令走 `cmd /C` |
 | Windows x86_64（sign 版） | msvc + `clang-cl` | `cargo build --release --bin rt-poc-sign --features sign`：`build.rs` 调 `qjs-build-clangcl.bat`（需要 VS2022 `vcvars64` + `clang-cl`）编出 `libqjs.lib`。产物与 msvc 本体同族，可正常跑；mingw 交叉编的 PE 版在本机会启动即 `0xC0000005`，已弃用 |
 | Android armv7 / arm64 | NDK clang 交叉编译 | 见 [`docs/build.md`](docs/build.md)，注意 bionic 的 `strerror(11)="Try again"` |
 
@@ -313,11 +315,13 @@ STS 在进程内缓存 50 分钟，`/upload` 连续调用不会重复签。
 | `invalid peer certificate: UnknownIssuer` | 出口有 TLS 中间人网关（如 `alb-outbound-gateway CA`），设 `RT_CA_FILE=/etc/ssl/certs/ca-certificates.crt` 或网关根证书 |
 | `/sign`、`/send` 报 `{"ok":false,"stage":"sign","err":"init: __signReq missing"}` | 当前构建里的签名 JS 是占位文件：把真实 `bdms-sdk.js`、`entry.js` 放进 `assets/` 后重编（`touch build.rs` 或 `cargo clean -p rt-poc` 强制重跑 build script），`/sign` 才会真的产出 `a_bogus` |
 | `/send` 返回 `detail` 里含 `"type":"verify"` | 基本是 `conversation_id` 传了空值：空值会新建会话，新会话首条消息最容易触发人机验证。先 `GET /sessions` 取一个已有 id 带上再发（实测 `.53` 空 cid → `verify`，带 cid → `200` + 正常回答） |
+| Windows 上满屏 `ws recv: … (os error 10060)`、每几秒重连一次 | 已修（v1.4.13）：WS 读超时原来靠英文字符串匹配判 `idle`，中文 Windows 的 `WSAETIMEDOUT` 文案「由于连接方在一段时间后没有正确答复…」一个都命中不了，5s 静默就被当致命错误踢掉重连。现在判 `io::ErrorKind::WouldBlock / TimedOut`，外加 `os error 10060` 兜底 |
 
 ## 目录结构
 
 ```
 src/devlink.rs   设备身份 + report_device + WS 循环 + 命令分发（核心，900 行）
+src/cli.rs       两个 bin 共用的子命令分发与 --help
 src/wss.rs       TLS WebSocket 客户端（rustls + ring，含 https_post/https_get）
 src/pbbp2.rs     frontier pbbp2 帧编解码
 src/svc.rs       豆包 HTTP 接口（走 curl 子进程）
