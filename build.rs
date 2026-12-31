@@ -40,11 +40,17 @@ fn prepare_assets(out: &Path) {
 }
 
 fn build_qjs() {
-    let lib = Path::new("qjs-prebuilt/libqjs.a");
+    // Windows(msvc ABI) 用 clang-cl 产 qjs-prebuilt/libqjs.lib；其余平台用 qjs-build.sh 产 libqjs.a
+    let lib = if cfg!(windows) {
+        Path::new("qjs-prebuilt/libqjs.lib")
+    } else {
+        Path::new("qjs-prebuilt/libqjs.a")
+    };
     for f in QJS_SRC {
         println!("cargo:rerun-if-changed={f}");
     }
     println!("cargo:rerun-if-changed=qjs-build.sh");
+    println!("cargo:rerun-if-changed=qjs-build-clangcl.bat");
 
     let lib_t = std::fs::metadata(lib).ok().and_then(|m| m.modified().ok());
     let need = match lib_t {
@@ -52,12 +58,19 @@ fn build_qjs() {
         Some(t) => QJS_SRC.iter().filter_map(|f| mtime(f)).any(|s| s > t),
     };
     if need {
-        let shell = if cfg!(windows) { "sh" } else { "sh" };
-        eprintln!("[build] 重编 quickjs 静态库（需要 cc + sh，Windows 请用 --no-default-features 构建）");
-        let st = std::process::Command::new(shell)
-            .arg("qjs-build.sh")
-            .status()
-            .expect("运行 qjs-build.sh 失败：sign 特性需要可用的 sh 与 C 编译器");
+        eprintln!("[build] 重编 quickjs 静态库");
+        let st = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("qjs-build-clangcl.bat")
+                .status()
+                .expect("运行 qjs-build-clangcl.bat 失败：需要 VS2022(vcvars64) 与 clang-cl")
+        } else {
+            std::process::Command::new("sh")
+                .arg("qjs-build.sh")
+                .status()
+                .expect("运行 qjs-build.sh 失败：sign 特性需要可用的 sh 与 C 编译器")
+        };
         assert!(st.success(), "qjs-build.sh 退出码非 0");
     }
     println!("cargo:rustc-link-search=native=qjs-prebuilt");

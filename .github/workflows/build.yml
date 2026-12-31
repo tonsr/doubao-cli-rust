@@ -82,17 +82,27 @@ jobs:
         if: matrix.name == 'linux-x86_64'
         run: cargo build --release --bin rt-poc-sign --features sign --target ${{ matrix.target }}
 
-      # Windows 的 sign 版：QuickJS 用 mingw gcc 交叉编成 PE 静态库，
-      # 由 build.rs 在 sign 特性下自动跑 qjs-build.sh（CC/AR 从环境变量取）。
-      - name: 构建签名服务（Windows x86_64，gnu 工具链）
+      # Windows 的 sign 版走 MSVC ABI：clang-cl 编 QuickJS（cl 不认 __attribute__），
+      # 产物与已跑通的 msvc 本体同族，不吃 Defender 对静态 mingw 的误杀。
+      - name: 构建签名服务（Windows x86_64，msvc + clang-cl）
+        if: matrix.name == 'windows-x86_64'
+        shell: cmd
+        run: |
+          if not exist dist mkdir dist
+          cargo build --release --bin rt-poc-sign --features sign --target ${{ matrix.target }} > build-win.log 2>&1
+          type build-win.log
+          if exist target\${{ matrix.target }}\release\rt-poc-sign.exe (copy /Y target\${{ matrix.target }}\release\rt-poc-sign.exe dist\rt-poc-sign-${{ matrix.name }}.exe) else (copy /Y build-win.log dist\build-msvc-errors.log)
+
+      # mingw 交叉编的 exe 在本机 Windows 上启动即 0xC0000005，且常被 Defender 判毒，先留着但不作为发布主路径
+      - name: 构建签名服务（Windows x86_64，gnu 交叉，实验）
         if: matrix.name == 'windows-x86_64-gnu'
+        continue-on-error: true
         env:
           CC: x86_64-w64-mingw32-gcc
           AR: x86_64-w64-mingw32-ar
         run: |
           rm -f qjs-prebuilt/libqjs.a
-          cargo build --release --bin rt-poc-sign --features sign --target ${{ matrix.target }}
-          file target/${{ matrix.target }}/release/rt-poc-sign.exe || true
+          cargo build --release --bin rt-poc-sign --features sign --target ${{ matrix.target }} || true
 
       - name: 打包产物
         shell: bash
