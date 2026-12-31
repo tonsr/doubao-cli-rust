@@ -1739,9 +1739,7 @@ fn main() {
     install_signals();
     // 控制口令（一次性执行后退出）：api on|off、exec on|off、status
     let a: Vec<String> = std::env::args().collect();
-    if matches!(a.get(1).map(|s| s.as_str()), Some("login") | Some("--login")) {
-        std::process::exit(rtpoc::install::login_run());
-    }
+    // --install 走带"云电脑代产 ck"回调的版本：只有本构建内嵌了 QuickJS 才能这么干
     if matches!(a.get(1).map(|s| s.as_str()), Some("install") | Some("--install")) {
         let force = a.iter().any(|x| x == "--force" || x == "-f");
         let state: Shared = Arc::new(Mutex::new(Stats::default()));
@@ -1751,40 +1749,10 @@ fn main() {
         };
         std::process::exit(rtpoc::install::do_install(Some(&cb), force));
     }
-    if matches!(a.get(1).map(|s| s.as_str()), Some("qr")) {
-        let path = a
-            .get(2)
-            .cloned()
-            .unwrap_or_else(|| format!("{}/qr.png", platform::paths().dir));
-        let r = std::fs::read(&path)
-            .map_err(|e| format!("读 {path}: {e}"))
-            .and_then(|d| rtpoc::qrterm::decode_png(&d))
-            .and_then(|img| {
-                if std::env::var("RT_QR_DEBUG").is_ok() {
-                    let mn = img.gray.iter().copied().min().unwrap_or(0);
-                    let mx = img.gray.iter().copied().max().unwrap_or(0);
-                    let dk = img.gray.iter().filter(|&&v| v < 128).count();
-                    eprintln!(
-                        "[qr] {}x{} min={mn} max={mx} dark<128={dk} ({:.1}%)",
-                        img.w,
-                        img.h,
-                        dk as f64 * 100.0 / (img.w * img.h) as f64
-                    );
-                    let n = 12.min(img.gray.len());
-                    eprintln!("[qr] row0[..{n}]={:?}", &img.gray[..n]);
-                }
-                rtpoc::qrterm::to_art(&img)
-            });
-        match r {
-            Ok(a) => {
-                println!("{a}");
-                std::process::exit(0);
-            }
-            Err(e) => {
-                eprintln!("[qr] {e}");
-                std::process::exit(1);
-            }
-        }
+    // 本体那套一次性子命令（--help/--login/qr/devices/run/sessions/history/send…）与 rt-poc 共用同一实现，
+    // 这样"下一个 exe 就能干全部事"，不用再记哪个构建有哪些命令。
+    if let Some(rc) = rtpoc::cli::dispatch(&a, true) {
+        std::process::exit(rc);
     }
     if let Some(sub) = a.get(1).map(|s| s.as_str()) {
         let on = matches!(a.get(2).map(|s| s.as_str()), Some("on") | Some("1") | Some("true"));

@@ -171,14 +171,24 @@ Origin: chrome://doubao-js-runtime\r\nCookie: {cookie}\r\nUser-Agent: {ua}\r\n\r
                 Ok(0) => return Err("ws closed".into()),
                 Ok(r) => self.buf.extend_from_slice(&tmp[..r]),
                 Err(e) => {
-                    let s = e.to_string();
-                    if self.buf.is_empty()
-                        && (s.contains("timed out")
+                    // 读超时在两种平台上是两种东西，必须按 kind 判，不能按文案：
+                    //   Linux  EAGAIN        -> WouldBlock, "Resource temporarily unavailable (os error 11)"
+                    //   Windows WSAETIMEDOUT -> TimedOut,   "由于连接方在一段时间后没有正确答复…(os error 10060)"
+                    // 以前只匹配英文字符串，中文 Windows 一个都命中不了，
+                    // 于是每 5s 静默超时都被当致命错误 -> break -> 重连，日志里就是满屏 os error 10060。
+                    let idle = matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) || {
+                        let s = e.to_string();
+                        s.contains("timed out")
                             || s.contains("Would block")
                             || s.contains("temporarily")
                             || s.contains("Try again")
-                            || s.contains("os error 11"))
-                    {
+                            || s.contains("os error 11")
+                            || s.contains("os error 10060")
+                    };
+                    if self.buf.is_empty() && idle {
                         return Err("idle".into());
                     }
                     return Err(format!("ws recv: {e}"));
