@@ -96,7 +96,7 @@ fn spawn_js(state: Shared) -> Sender<Job> {
                                 SDK.len(),
                                 ENTRY.as_ptr() as *const _,
                                 ENTRY.len(),
-                                &mut err,
+&mut err,
                             )
                         };
                         if q.is_null() {
@@ -123,8 +123,8 @@ fn spawn_js(state: Shared) -> Sender<Job> {
                             handle.as_ref().unwrap().0,
                             job.req.as_ptr() as *const _,
                             job.req.len(),
-                            &mut err,
-                            &mut out_ms,
+&mut err,
+&mut out_ms,
                         )
                     };
                     let ms = t0.elapsed().as_millis();
@@ -437,9 +437,9 @@ fn handle(
     // 运行时开关：api 未开启时除 /health 外一律 503，改开关不用重启进程
     if !path.starts_with("/health") && !platform::ctl_api_on() {
         respond(
-            &mut stream,
+&mut stream,
             "503 Service Unavailable",
-            &json!({"ok": false, "err": "API 未开启：设备上执行 `rt-poc-sign api on`"}),
+&json!({"ok": false, "err": "API 未开启：设备上执行 `rt-poc-sign api on`"}),
         );
         return;
     }
@@ -447,8 +447,8 @@ fn handle(
     // 可选鉴权：设了 RT_TOKEN 才校验，否则保持原来的裸奔行为（不影响老客户端）
     let need = std::env::var("RT_TOKEN").unwrap_or_default();
     if !need.is_empty()
-        && !path.starts_with("/health")
-        && !path.starts_with("/rss")
+&& !path.starts_with("/health")
+&& !path.starts_with("/rss")
     {
         let qtok = path
             .split_once('?')
@@ -459,9 +459,9 @@ fn handle(
             .unwrap_or("");
         if hdr_token != need && qtok != need {
             respond(
-                &mut stream,
+&mut stream,
                 "401 Unauthorized",
-                &json!({"ok": false, "err": "需要 X-Token（或 ?token=）"}),
+&json!({"ok": false, "err": "需要 X-Token（或 ?token=）"}),
             );
             return;
         }
@@ -470,9 +470,9 @@ fn handle(
     if path.starts_with("/health") || path.starts_with("/rss") {
         let s = state.lock().unwrap().clone();
         respond(
-            &mut stream,
+&mut stream,
             "200 OK",
-            &json!({
+&json!({
                 "ok": true,
                 "loaded": s.loaded,
                 "signs": s.signs,
@@ -523,9 +523,9 @@ fn handle(
         if !ime.contains("com.zxtt.dumbime") {
             eprintln!("[inject] skip, default ime = {}", ime.trim());
             respond(
-                &mut stream,
+&mut stream,
                 "200 OK",
-                &json!({"ok": false, "handled": false, "via": "none",
+&json!({"ok": false, "handled": false, "via": "none",
                         "reason": format!("默认输入法不是哑IME: {}", ime.trim())}),
             );
             return;
@@ -549,9 +549,9 @@ fn handle(
         if !(view.contains("EditText") || view.contains("AutoCompleteTextView")) {
             eprintln!("[inject] no-editable view={}", view);
             respond(
-                &mut stream,
+&mut stream,
                 "200 OK",
-                &json!({"ok": false, "handled": false, "via": "none",
+&json!({"ok": false, "handled": false, "via": "none",
                         "reason": format!("当前无可编辑输入框: {}", view)}),
             );
             return;
@@ -583,9 +583,9 @@ fn handle(
         };
         eprintln!("[inject] len={} clear={} ok={} {}", t.chars().count(), clr, ok, note);
         respond(
-            &mut stream,
+&mut stream,
             "200 OK",
-            &json!({"ok": ok, "handled": ok, "via": "ime", "len": t.chars().count()}),
+&json!({"ok": ok, "handled": ok, "via": "ime", "len": t.chars().count()}),
         );
         return;
     }
@@ -651,9 +651,9 @@ fn handle(
     if path.starts_with("/inject/status") {
         let (ime, top) = inject_status_cached();
         respond(
-            &mut stream,
+&mut stream,
             "200 OK",
-            &json!({
+&json!({
                 "ok": true,
                 "ime": ime.trim(),
                 "dumb": ime.contains("com.zxtt.dumbime"),
@@ -680,9 +680,9 @@ fn handle(
         }
         let fresh = seq > since;
         respond(
-            &mut stream,
+&mut stream,
             "200 OK",
-            &json!({"ok": true, "seq": seq, "text": if fresh { text } else { String::new() }}),
+&json!({"ok": true, "seq": seq, "text": if fresh { text } else { String::new() }}),
         );
         return;
     }
@@ -1283,9 +1283,9 @@ Cache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
         }
         let _ = (&mid, &pre_gen);
         respond(
-            &mut stream,
+&mut stream,
             "200 OK",
-            &json!({
+&json!({
                 "ok": true,
                 "identifier": identifier,
                 "pre_handle": pre_ok,
@@ -1565,78 +1565,84 @@ fn warn_home(d: &std::path::Path) -> String {
     }
 }
 
+
 // ==================== 新环境安装：rt-poc-sign --install ====================
 //
-// 思路：本机没有真 device_id（自造 id 上不了 WS 网关），而 device_register 需要
-// x-argus，只有官方 CLI 能发。所以把"注册"这一步外包给云电脑上的 Agent，
-// 用 /chat/completion 新建一个会话把内置提示词发出去，云电脑在注册机上跑一次
-// 官方 CLI，把 device_id / pc_uuid / device_name 以固定标记回传；本机解析后落盘，
-// 再把自己拉起来上线。
+// 思路（已实测）：device_id 不需要预注册。devlink/ck.txt 里有一份有效账号
+// cookie 时，report_device 直接回 code 0，服务端就把该 id 登记进账号设备表，
+// WS 随即连上。所以自举只需要：一份 ck + 一个 16 位数字 id + apiq 模板。
+// 不需要官方 CLI、不需要 device_register/x-argus、不需要云电脑代注册。
 
-// 提示词必须通用：不得写死任何私有 IP / 容器名 / HOME。
-// 注册机坐标由调用方用环境变量 RT_INSTALL_REGISTRAR 注入（自由文本）；
-// 不给也让云电脑自己找它能访问的、已登录的官方 CLI，找不到就回 RT_FAIL。
-
-fn install_prompt() -> String {
-    let reg = std::env::var("RT_INSTALL_REGISTRAR")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let head = if reg.is_empty() {
-        "注册机：用你自己就能访问、并且已经登录过官方 doubao-cli 的环境（本机优先）。\
-         \n不要新装 CLI、不要重新扫码；找不到可用注册机就直接输出 RT_FAIL=no-registrar。"
-            .to_string()
-    } else {
-        format!("注册机（调用方指定，严格按这个走）：\n{reg}")
-    };
-    let mut v: Vec<String> = vec![
-        "【rt-poc 装机任务｜只做代注册，别做别的】".into(),
-        "".into(),
-        "你在云电脑上，有 Bash。任务：为远端一台新机器代注册一个豆包执行器 device_id。".into(),
-        "".into(),
-        head,
-        "".into(),
-        "步骤：".into(),
-        "1) 生成新 pc_uuid：uuid4 去掉连字符，32 位小写 hex".into(),
-        "2) 删除注册机 $HOME/.local/share/doubao_cli/aha_net/ttnet/tt_net_config.config".into(),
-        "3) 串行启动官方 doubao-cli（一次只跑一个），等 device_register 完成".into(),
-        "4) 从 $HOME/.local/share/doubao_cli/aha_net/ttnet/tt_net_config.config 读出 device_id".into(),
-        "   （该文件 80 字节左右，形如 device_id&#*<id>@$*tnc_etag&#*<etag>@$*）".into(),
-        "5) 同一注册机两次注册间隔 ≥120 秒；禁止同一 device_id 多实例并发".into(),
-        "".into(),
-        "硬性输出要求：只输出下面三行，无解释、无 markdown、无代码块：".into(),
-        "RT_DEVICE_ID=<device_id>".into(),
-        "RT_PC_UUID=<pc_uuid>".into(),
-        "RT_DEV_NAME=<机器名，两台字，字母数字连字符>".into(),
-        "".into(),
-        "任一步失败，只输出一行：RT_FAIL=<原因>".into(),
-        "注册机上没有登录态：RT_FAIL=need-login".into(),
-        "访问不到任何注册机：RT_FAIL=no-registrar".into(),
-    ];
-    // 可选：把本机已登录的 cookie 一并交给对方，省掉注册机再扫码
-    if std::env::var("RT_INSTALL_WITH_COOKIE")
-        .map(|x| x == "1" || x.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
-        if let Ok(ck) = svc::cookie_header() {
-            v.push("".into());
-            v.push(
-                "调用方已经登录，下面是它的账号 cookie。把这份 cookie 注入注册机上官方 \
-                 doubao-cli 的登录态（按它实际读 cookie 的位置写，或直接构造它的 cookies \
-                 文件），然后照常跑 device_register；不要再扫码。"
-                    .into(),
-            );
-            v.push(format!("COOKIE: {ck}"));
-            v.push(
-                "这份 cookie 只用于本次注册：不要回显、不要写进任何日志或文件、不要留在会话里；\
-                 用完整条流程就丢掉。"
-                    .into(),
-            );
-        }
-    }
-    v.join("\n")
+/// 16 位数字 id 合法性：纯数字、长度 10..=20
+fn valid_dev_id(s: &str) -> bool {
+    let s = s.trim();
+    !s.is_empty() && s.len() >= 10 && s.len() <= 20 && s.chars().all(|c| c.is_ascii_digit())
 }
 
+fn env_nonempty(k: &str) -> Option<String> {
+    std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn env_flag(k: &str) -> bool {
+    std::env::var(k)
+        .map(|x| x == "1" || x.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// 16 位数字 device_id（纳秒时间戳前 16 位，实践上不冲突）
+fn rand_id16() -> String {
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut t: String = n.to_string().chars().take(16).collect();
+    while t.len() < 16 {
+        t.push('0');
+    }
+    t
+}
+
+/// 32 位小写 hex pc_uuid
+fn rand_hex32() -> String {
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = n ^ ((std::process::id() as u64) << 32) ^ 0x9E37_79B9_7F4A_7C15;
+    let mut s = String::new();
+    for _ in 0..4 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        s.push_str(&format!("{:08x}", (x & 0xffff_ffff) as u32));
+    }
+    s
+}
+
+/// devlink 用的握手参数模板（device_id 会被 apiq_with_dev 自动替换）
+fn default_apiq(id: &str) -> String {
+    format!(
+        "device_platform=web&os=linux&os_version=6.12.120&os_arch=aarch64&doubao_device_platform=desktop&aid=1072024&real_aid=1072024&pkg_type=inhouse_version&device_id={id}&pc_version=2.42.1&doubao_pc_version=2.42.1&region=CN&sys_region=CN&samantha_web=1&web_platform=desktop&version_code=20800&language=zh&use-olympus-account=1&runtime=web&runtime_version=3.51.0&client_platform=pc_client&chromium_version=147.0.7727.149&fp=verify_{id}"
+    )
+}
+
+/// 从日志文件 offset 之后读新增内容
+fn tail_since(path: &str, off: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return String::new(),
+    };
+    if f.seek(SeekFrom::Start(off)).is_err() {
+        return String::new();
+    }
+    let mut buf = String::new();
+    let _ = f.read_to_string(&mut buf);
+    buf
+}
+
+
+#[allow(dead_code)]
 /// 从回复正文里抓 "KEY=值"（允许被 markdown 包裹）
 fn pick(t: &str, key: &str) -> Option<String> {
     let i = t.find(key)?;
@@ -1682,6 +1688,27 @@ fn send_text(tx: &Sender<Job>, text: &str, tmo: u64) -> Result<Value, String> {
     Ok(svc::send_sse(&surl, &b, tmo))
 }
 
+/// 只取与本机 RT_HOME 相同的实例（不同目录=不同身份，不算冲突）
+#[cfg(unix)]
+fn other_instances_same_home(home: &str) -> Vec<u32> {
+    let mut v: Vec<u32> = Vec::new();
+    for pid in other_instances() {
+        if let Ok(e) = std::fs::read(format!("/proc/{pid}/environ")) {
+            for kv in String::from_utf8_lossy(&e).split('\0') {
+                if kv.starts_with("RT_HOME=") && kv[8..].trim() == home.trim() {
+                    v.push(pid);
+                }
+            }
+        }
+    }
+    v
+}
+
+#[cfg(not(unix))]
+fn other_instances_same_home(_home: &str) -> Vec<u32> {
+    Vec::new()
+}
+
 /// 扫 /proc 找其它 rt-poc 实例（避免 --install 拉起第二份抢 8399 和 device_id）
 #[cfg(unix)]
 fn other_instances() -> Vec<u32> {
@@ -1708,129 +1735,173 @@ fn other_instances() -> Vec<u32> {
     Vec::new()
 }
 
-fn do_install(tx: Sender<Job>, force: bool) -> i32 {
+fn do_install(_tx: Sender<Job>, force: bool) -> i32 {
     let p = platform::paths();
     let _ = std::fs::create_dir_all(p.dir);
 
-    // 1) 已经有真 device_id 就不再注册，幂等
+    // 1) 已有有效身份就幂等早退
     if !force {
         if let Ok(t) = std::fs::read_to_string(p.dev) {
-            let s = t.trim().to_string();
-            if s.len() >= 10 && s.len() <= 20 && s.chars().all(|c| c.is_ascii_digit()) {
-                println!("[install] 已安装 device_id={s}（重新注册加 --force）");
-                println!("[install] 直接起进程即可：RT_DEVLINK=1 RT_HOME={} <exe>", p.home);
+            if valid_dev_id(&t) {
+                let s = t.trim().to_string();
+                println!("[install] 已安装 device_id={s}（要换新身份加 --force）");
+                println!("[install] 起进程：RT_DEVLINK=1 RT_HOME={} <exe>", p.home);
                 return 0;
             }
         }
     }
 
-    // 2) cookie 是硬前提
-    if let Err(e) = svc::cookie_header() {
-        eprintln!("[install] 没有可用 cookie：{e}");
-        eprintln!(
-            "[install] 登录文件默认在 {}/doubao-svc/cookies.json，可用 RT_COOKIE_FILE 覆盖",
-            p.home
-        );
-        return 2;
-    }
-
-    // 3) 交给云电脑代注册
-    let tmo = std::env::var("RT_INSTALL_TIMEOUT")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(600);
-    println!("[install] 新建会话，交给云电脑代注册（最长等 {tmo}s）…");
-    if std::env::var("RT_INSTALL_REGISTRAR").map(|v| v.trim().is_empty()).unwrap_or(true) {
-        println!("[install] 未设置 RT_INSTALL_REGISTRAR：让云电脑自己找可用的已登录 CLI");
-    }
-    let res = match send_text(&tx, &install_prompt(), tmo) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("[install] 发送失败：{e}");
-            return 3;
+    // 2) ck 是唯一硬前提：devlink/ck.txt 优先，没有就从账号 cookie 落地一份
+    let cur = std::fs::read_to_string(p.ck).unwrap_or_default();
+    if cur.trim().len() < 100 {
+        match svc::cookie_header() {
+            Ok(s) if s.trim().len() >= 100 => {
+                if let Err(e) = std::fs::write(p.ck, s.trim()) {
+                    eprintln!("[install] 写 {} 失败：{e}", p.ck);
+                    return 3;
+                }
+                println!("[install] 已用账号 cookie 生成 devlink/ck.txt（{} 字节）", s.trim().len());
+            }
+            _ => {
+                eprintln!("[install] 没有可用 ck，三种给法任选：");
+                eprintln!("[install]   a) 先扫码：<exe> --login");
+                eprintln!("[install]   b) 指向已有 cookies.json：RT_COOKIE_FILE=/path/cookies.json <exe> --install");
+                eprintln!("[install]   c) 直接给 cookie 串：RT_INSTALL_CK='a=1; b=2' <exe> --install");
+                return 2;
+            }
         }
-    };
-    let text = res.get("text").and_then(|x| x.as_str()).unwrap_or("");
-    let conv = res.get("conversation_id").and_then(|x| x.as_str()).unwrap_or("");
-    println!("[install] 会话 {} 回复 {} 字", conv, text.chars().count());
-
-    if let Some(f) = pick(text, "RT_FAIL=") {
-        eprintln!("[install] 云电脑回报失败：{f}");
-        eprintln!("[install] 原始回复尾部：{}", text.chars().rev().take(400).collect::<String>().chars().rev().collect::<String>());
-        return 4;
     }
-    let id = match pick(text, "RT_DEVICE_ID=") {
-        Some(v) if v.chars().all(|c| c.is_ascii_digit()) && v.len() >= 10 => v,
-        _ => {
-            eprintln!("[install] 回复里没有合法的 RT_DEVICE_ID");
-            eprintln!("[install] 原始回复：{}", text.chars().take(600).collect::<String>());
-            return 5;
+    if let Some(k) = env_nonempty("RT_INSTALL_CK") {
+        if k.len() >= 100 {
+            let _ = std::fs::write(p.ck, &k);
+            println!("[install] 已按 RT_INSTALL_CK 覆盖 devlink/ck.txt（{} 字节）", k.len());
         }
-    };
-    let pcu = pick(text, "RT_PC_UUID=").filter(|v| v.len() == 32);
-    let name = pick(text, "RT_DEV_NAME=");
+    }
 
-    // 4) 落盘：先备份旧身份，失败可回滚
+    // 3) 生成身份
+    let id = env_nonempty("RT_INSTALL_ID")
+        .filter(|v| valid_dev_id(v))
+        .unwrap_or_else(rand_id16);
+    let pcu = env_nonempty("RT_INSTALL_PC_UUID")
+        .filter(|v| v.len() == 32)
+        .unwrap_or_else(rand_hex32);
+    let name = env_nonempty("RT_INSTALL_NAME")
+        .unwrap_or_else(|| format!("rt-poc-{}", &id[id.len().saturating_sub(6)..]));
+
+    // 4) apiq 模板缺就补默认
+    if std::fs::read_to_string(p.apiq)
+        .map(|s| s.trim().len() < 20)
+        .unwrap_or(true)
+    {
+        let _ = std::fs::write(p.apiq, default_apiq(&id));
+        println!("[install] 已补默认 devlink/apiq.txt");
+    }
+
+    // 5) 备份旧身份再落盘
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let bak = format!("{}.bak.{ts}", p.dev);
-    if let Ok(old) = std::fs::read(p.dev) {
-        if !old.is_empty() {
-            let _ = std::fs::write(&bak, &old);
-            println!("[install] 旧身份已备份 -> {bak}");
+    for path in [p.dev, p.pcuuid, p.devname] {
+        if let Ok(old) = std::fs::read(path) {
+            if !old.is_empty() {
+                let _ = std::fs::write(format!("{path}.bak.{ts}"), &old);
+            }
         }
     }
     if let Err(e) = std::fs::write(p.dev, &id) {
         eprintln!("[install] 写 {} 失败：{e}", p.dev);
         return 6;
     }
-    if let Some(ref u) = pcu {
-        let _ = std::fs::write(p.pcuuid, u);
-    }
-    if let Some(ref n) = name {
-        let _ = std::fs::write(p.devname, n);
-    }
-    println!("[install] 已写入 device_id={id}");
-    if let Some(ref u) = pcu {
-        println!("[install] 已写入 pc_uuid={u}");
-    }
-    if let Some(ref n) = name {
-        println!("[install] 已写入 device_name={n}");
-    }
+    let _ = std::fs::write(p.pcuuid, &pcu);
+    let _ = std::fs::write(p.devname, &name);
+    println!("[install] device_id={id} pc_uuid={pcu} name={name}");
 
-    // 5) 拉起守护（脱离当前进程，装完这条命令就结束）
-    let nostart = std::env::var("RT_INSTALL_NOSTART")
-        .map(|x| x == "1" || x.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    let others = other_instances();
-    if nostart || !others.is_empty() {
-        if !others.is_empty() {
-            println!("[install] 检测到已在运行的实例 pid={others:?}，不自动拉起（避免抢 8399 与 device_id）");
-            println!("[install] 让新身份生效：先停掉旧实例再启动，或用 RT_INSTALL_NOSTART=1 自行接管");
-        } else {
-            println!("[install] RT_INSTALL_NOSTART=1：已跳过自动拉起");
-        }
+    // 6) 拉起 + 自检
+    if env_flag("RT_INSTALL_NOSTART") {
+        println!("[install] RT_INSTALL_NOSTART=1：跳过自动拉起");
         return 0;
+    }
+    let all = other_instances();
+    let others = other_instances_same_home(p.home);
+    if all.len() > others.len() {
+        println!(
+            "[install] 注意：本机另有 {} 个实例跑在不同 RT_HOME（不同设备身份），共用 8399 会冲突，用 RT_LISTEN 错开",
+            all.len() - others.len()
+        );
+    }
+    if !others.is_empty() {
+        if env_flag("RT_INSTALL_RESTART") {
+            for pid in &others {
+                let _ = platform::run_command(&format!("kill -9 {pid}"), None);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            println!("[install] 已停掉旧实例 pid={others:?}");
+        } else {
+            println!("[install] 已有实例在跑 pid={others:?}，不自动拉起");
+            println!("[install] 让新身份生效：停掉旧实例后重启，或 RT_INSTALL_RESTART=1 让我接管");
+            return 0;
+        }
     }
     let exe = std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default();
     if cfg!(windows) {
-        println!("[install] 请手动启动：set RT_DEVLINK=1 && {exe}");
+        println!("[install] Windows 请手动起：set RT_DEVLINK=1 && {exe}");
         return 0;
     }
-    let logf = format!("{}/single.log", p.home);
-    let cmd = format!(
-        "RT_DEVLINK=1 setsid nohup {exe} >> {logf} 2>&1 & echo $!"
-    );
+    let logp = format!("{}/devlink.log", p.dir);
+    let off = std::fs::metadata(&logp).map(|m| m.len()).unwrap_or(0);
+    let outlog = format!("{}/single.log", p.home);
+    let cmd = format!("RT_DEVLINK=1 setsid nohup {exe} >> {outlog} 2>&1 < /dev/null & echo $!");
     let (code, out, err) = platform::run_command(&cmd, Some(std::path::Path::new(p.home)));
     if code != 0 {
-        eprintln!("[install] 拉起守护失败 rc={code} {err}");
+        eprintln!("[install] 拉起失败 rc={code} {err}");
         return 7;
     }
-    println!("[install] 守护已拉起 pid={} 日志={logf}", out.trim());
-    println!("[install] 上线确认：rt-poc-sign status / tail -f {}/devlink/devlink.log", p.home);
-    0
+    println!("[install] 守护已拉起 pid={} 日志={outlog}", out.trim());
+
+    let werr = std::env::var("RT_INSTALL_WAIT")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(25);
+    print!("[install] 等待上线（最长 {werr}s）");
+    let mut verdict = "timeout";
+    let rounds = werr * 2;
+    for _ in 0..rounds {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let seg = tail_since(&logp, off);
+        if seg.contains(r#"report_device -> {"code":0"#) || seg.contains("report_device ok") {
+            verdict = "ok";
+            break;
+        }
+        if seg.contains("login invalid") {
+            verdict = "login-invalid";
+            break;
+        }
+        if seg.contains("Handshake-Status: 417") {
+            verdict = "417";
+            break;
+        }
+    }
+    println!();
+    match verdict {
+        "ok" => {
+            println!("[install] OK 上线成功 device_id={id} name={name}");
+            println!("[install] 核对：<exe> devices（RT_HOME={} 下）", p.home);
+            0
+        }
+        "login-invalid" => {
+            eprintln!("[install] 上线失败：ck 已过期（710012001 login invalid），换一份 ck 再装");
+            8
+        }
+        "417" => {
+            eprintln!("[install] 上线失败：WS 握手 417，多半也是 ck 失效；换 ck 重试");
+            9
+        }
+        _ => {
+            eprintln!("[install] {werr}s 内没看到 result，查日志：tail -f {logp}");
+            10
+        }
+    }
 }
 
 // ==================== 扫码登录：rt-poc-sign --login ====================
