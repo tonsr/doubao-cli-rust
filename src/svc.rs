@@ -40,6 +40,16 @@ pub fn uuid4() -> String {
 }
 
 pub fn cookie_header() -> Result<String, String> {
+    // 优先吃"整条 raw cookie"（<RT_HOME>/doubao-svc/cookie_raw.txt，单行 `a=1; b=2`）：
+    // 从真实浏览器抓包里抄下来的那份最全（含 msToken / user_token / odin_tt），
+    // 比我们从 json 里拼的更容易过服务端风控。
+    let raw_path = crate::platform::home().join("doubao-svc/cookie_raw.txt");
+    if let Ok(s) = std::fs::read_to_string(&raw_path) {
+        let s = s.trim().to_string();
+        if s.contains("sessionid=") && s.contains("=") {
+            return Ok(s);
+        }
+    }
     let txt = std::fs::read_to_string(cookie_file()).map_err(|e| format!("cookie: {e}"))?;
     let arr: Vec<Value> = serde_json::from_str(&txt).map_err(|e| format!("cookie json: {e}"))?;
     let mut out = Vec::new();
@@ -72,11 +82,39 @@ fn rt_web_id() -> String {
         .unwrap_or_else(|| TEA_UUID.to_string())
 }
 
+/// 服务端反爬三件套里的 msToken：优先 devlink/mstoken.txt，其次从 raw cookie 里捞。
+fn rt_ms_token() -> String {
+    if let Ok(s) = std::fs::read_to_string(crate::platform::devlink_file("mstoken.txt")) {
+        let s = s.trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    let raw = std::fs::read_to_string(crate::platform::home().join("doubao-svc/cookie_raw.txt")).unwrap_or_default();
+    if let Some(p) = raw.find("msToken=") {
+        let rest = &raw[p + 8..];
+        let end = rest.find(';').unwrap_or(rest.len());
+        return rest[..end].trim().to_string();
+    }
+    String::new()
+}
+
+/// web 端 device_id（不是设备级 device_id）：优先 devlink/web_device.txt。
+fn rt_web_device() -> String {
+    std::fs::read_to_string(crate::platform::devlink_file("web_device.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() > 6)
+        .unwrap_or_default()
+}
+
 pub fn completion_url(tab: &str) -> String {
     let (fp, wid) = (rt_fp(), rt_web_id());
+    let dev = rt_web_device();
+    let mst = rt_ms_token().replace('=', "%3D");
     let qs = format!(
-        "aid=497858&device_id=&device_platform=web&doubao_device_platform=web&doubao_pc_version=3.48.5\
-&fp={fp}&language=zh&os=android&pc_version=3.48.5&pkg_type=release_version&real_aid=497858\
+        "aid=497858&device_id={dev}&device_platform=web&doubao_device_platform=web&doubao_pc_version=3.52.2\
+&fp={fp}&language=zh&msToken={mst}&os=windows&pc_version=3.52.2&pkg_type=release_version&real_aid=497858\
 &region=CN&samantha_web=1&sys_region=CN&tea_uuid={wid}&tz_name=Asia%2FShanghai\
 &use-olympus-account=1&version_code=20800&web_id={wid}&web_platform=browser&web_tab_id={tab}"
     );
