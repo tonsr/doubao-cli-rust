@@ -19,6 +19,7 @@ pub struct Job {
 }
 
 pub mod asyncjob;
+pub mod imgup;
 pub mod bridge;
 pub mod devlink;
 pub mod pbbp2;

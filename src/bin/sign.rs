@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use rtpoc::{
-    asyncjob, bridge, devlink, pbbp2, platform, script, svc, wss, Job,
+    asyncjob, bridge, devlink, imgup, pbbp2, platform, script, svc, wss, Job,
 };
 
 const SDK: &str = include_str!(concat!(env!("OUT_DIR"), "/bdms-sdk.js"));
@@ -292,6 +292,9 @@ struct Recall {
     at: Instant,
 }
 static RECALL: Mutex<Vec<(String, Recall)>> = Mutex::new(Vec::new());
+
+/// prepare_upload 签发的 STS 缓存（含 __exp 秒级过期，提前 5 分钟刷新）
+static STS: Mutex<Option<Value>> = Mutex::new(None);
 
 fn tv_ui_set(v: &str) {
     if let Ok(mut g) = TV_UI.lock() {
@@ -598,8 +601,11 @@ fn handle(
             respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": "url 不接受"}));
             return;
         }
-        let dir = "/media/storage/rt-poc/imgcache";
-        let _ = std::fs::create_dir_all(dir);
+        let dir = std::env::var("RT_IMGCACHE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{}/imgcache", platform::paths().home));
+        let _ = std::fs::create_dir_all(&dir);
         let png = u.to_ascii_lowercase().contains(".png");
         let fp = format!("{}/{}.{}", dir, fnv1a(&u), if png { "png" } else { "jpg" });
         let mut bytes: Option<Vec<u8>> = None;
@@ -1032,6 +1038,273 @@ Cache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
         return;
     }
 
+    if is_post && path.starts_with("/upload") {
+        let t0 = std::time::Instant::now();
+        let req: Value = match serde_json::from_slice::<Value>(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": format!("bad json: {e}")}));
+                return;
+            }
+        };
+        let (bytes, fname) = if let Some(p) = req.get("path").and_then(|x| x.as_str()) {
+            match std::fs::read(p) {
+                Ok(b) => (b, p.rsplit('/').next().unwrap_or("image.png").to_string()),
+                Err(e) => {
+                    respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": format!("read {p}: {e}")}));
+                    return;
+                }
+            }
+        } else if let Some(s) = req.get("b64").and_then(|x| x.as_str()) {
+            (imgup::b64d(s), "image.png".to_string())
+        } else {
+            respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": "missing path/b64"}));
+            return;
+        };
+        if bytes.is_empty() {
+            respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": "empty file"}));
+            return;
+        }
+        let cookie = match svc::cookie_header() {
+            Ok(c) => c,
+            Err(e) => {
+                respond(&mut stream, "500 Internal Server Error", &json!({"ok": false, "stage": "cookie", "err": e}));
+                return;
+            }
+        };
+        // ---- 1. STS（缓存 50 分钟）----
+        let cached = {
+            let g = STS.lock().unwrap();
+            match &*g {
+                Some(v) if v.get("__exp").and_then(|x| x.as_i64()).unwrap_or(0) > imgup::now_secs() + 300 => Some(v.clone()),
+                _ => None,
+            }
+        };
+        let sts = if let Some(v) = cached {
+            v
+        } else {
+            let tab = svc::uuid4();
+            let purl = svc::prepare_upload_url(&tab);
+            let pb = json!({"tenant_id":"5","scene_id":"5","resource_type":2}).to_string();
+            let (rtx, rrx) = mpsc::channel();
+            if tx.send(Job { req: svc::sign_payload(&purl, &pb, &cookie), resp: rtx }).is_err() {
+                respond(&mut stream, "500 Internal Server Error", &json!({"ok": false, "stage": "sign_channel", "err": "js thread gone"}));
+                return;
+            }
+            let signed = match rrx.recv_timeout(Duration::from_secs(60)) {
+                Ok(Ok((out, _ms))) => {
+                    let pv: Value = serde_json::from_str(&out).unwrap_or(json!({}));
+                    match pv.get("url").and_then(|x| x.as_str()) {
+                        Some(u) if u.contains("a_bogus=") => u.to_string(),
+                        _ => {
+                            respond(&mut stream, "500 Internal Server Error", &json!({"ok": false, "stage": "sign_sts", "err": "no a_bogus: entry.js 白名单要加 /alice/resource/prepare_upload", "raw": out.chars().take(200).collect::<String>()}));
+                            return;
+                        }
+                    }
+                }
+                _ => {
+                    respond(&mut stream, "504 Gateway Timeout", &json!({"ok": false, "stage": "sign_sts", "err": "timeout"}));
+                    return;
+                }
+            };
+            let hdrs = vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("Referer".to_string(), "https://www.doubao.com/chat/".to_string()),
+                ("Cookie".to_string(), cookie.clone()),
+                ("User-Agent".to_string(), svc::UA.to_string()),
+                ("agw-js-conv".to_string(), "str".to_string()),
+            ];
+            let (code, txt) = match imgup::curl(&signed, "POST", &hdrs, Some(pb.as_bytes()), 30) {
+                Ok(x) => x,
+                Err(e) => {
+                    respond(&mut stream, "502 Bad Gateway", &json!({"ok": false, "stage": "prepare_upload", "err": e}));
+                    return;
+                }
+            };
+            let mut pv: Value = serde_json::from_str(&txt).unwrap_or(json!({}));
+            if code != 200 || pv.get("code").and_then(|x| x.as_i64()).unwrap_or(-1) != 0 {
+                respond(&mut stream, "502 Bad Gateway", &json!({"ok": false, "stage": "prepare_upload", "http": code, "resp": txt.chars().take(400).collect::<String>()}));
+                return;
+            }
+            if let Some(o) = pv.as_object_mut() {
+                o.insert("__exp".into(), json!(imgup::now_secs() + 3000));
+            }
+            *STS.lock().unwrap() = Some(pv.clone());
+            pv
+        };
+        let (service_id, ak, sk, token, _exp) = match imgup::sts_of(&sts) {
+            Some(x) => x,
+            None => {
+                respond(&mut stream, "500 Internal Server Error", &json!({"ok": false, "stage": "sts_parse", "resp": sts.to_string().chars().take(300).collect::<String>()}));
+                return;
+            }
+        };
+        // ---- 2. ApplyImageUpload ----
+        let ext = format!(".{}", fname.rsplit('.').next().unwrap_or("png"));
+        let rnd0 = svc::uuid4();
+        let apply = imgup::apply_url(&service_id, bytes.len(), &ext, &rnd0[..8]);
+        let (amz, ymd) = imgup::utc_stamps();
+        let auth = imgup::sigv4("GET", &apply, b"", &ak, &sk, &token, &amz, &ymd, false);
+        let hdrs = vec![
+            ("Authorization".to_string(), auth),
+            ("x-amz-security-token".to_string(), token.clone()),
+            ("x-amz-date".to_string(), amz.clone()),
+            ("Referer".to_string(), "https://www.doubao.com/chat/".to_string()),
+            ("Cookie".to_string(), cookie.clone()),
+            ("User-Agent".to_string(), svc::UA.to_string()),
+        ];
+        let (ac, at) = match imgup::curl(&apply, "GET", &hdrs, None, 30) {
+            Ok(x) => x,
+            Err(e) => {
+                respond(&mut stream, "502 Bad Gateway", &json!({"ok": false, "stage": "apply", "err": e}));
+                return;
+            }
+        };
+        let av: Value = serde_json::from_str(&at).unwrap_or(json!({}));
+        let ua_v = av.get("Result").and_then(|x| x.get("UploadAddress")).cloned().unwrap_or(json!({}));
+        let host = ua_v
+            .get("UploadHost")
+            .and_then(|x| x.as_str())
+            .or_else(|| {
+                ua_v.get("UploadHosts")
+                    .and_then(|x| x.as_array())
+                    .and_then(|a| a.get(0))
+                    .and_then(|x| x.as_str())
+            })
+            .unwrap_or("")
+            .to_string();
+        let si = ua_v.get("StoreInfos").and_then(|x| x.as_array()).and_then(|a| a.get(0)).cloned().unwrap_or(json!({}));
+        let store_uri = si.get("StoreUri").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let up_auth = si.get("Auth").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let session_key = av
+            .pointer("/Result/SessionKey")
+            .and_then(|x| x.as_str())
+            .or_else(|| av.pointer("/Result/UploadAddress/SessionKey").and_then(|x| x.as_str()))
+            .or_else(|| ua_v.get("SessionKey").and_then(|x| x.as_str()))
+            .unwrap_or("")
+            .to_string();
+        if host.is_empty() || store_uri.is_empty() || up_auth.is_empty() || session_key.is_empty() {
+            respond(&mut stream, "502 Bad Gateway", &json!({"ok": false, "stage": "apply_fields", "http": ac, "have": {"host": !host.is_empty(), "store": !store_uri.is_empty(), "auth": !up_auth.is_empty(), "session": !session_key.is_empty()}, "ua_keys": ua_v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()), "resp": at.chars().take(3000).collect::<String>()}));
+            return;
+        }
+        // ---- 3. 上传字节 ----
+        let put_url = format!("https://{host}/upload/v1/{store_uri}");
+        let crc = format!("{:08x}", imgup::crc32(&bytes));
+        let storage_u = std::env::var("RT_STORAGE_U").unwrap_or_else(|_| "1548543031262910".to_string());
+        let hdrs = vec![
+            ("Authorization".to_string(), up_auth),
+            ("Content-CRC32".to_string(), crc.clone()),
+            ("Content-Type".to_string(), "application/octet-stream".to_string()),
+            ("X-Storage-U".to_string(), storage_u),
+            ("Content-Disposition".to_string(), "attachment; filename=\"undefined\"".to_string()),
+        ];
+        let (_pc, pt) = match imgup::curl(&put_url, "POST", &hdrs, Some(&bytes), 120) {
+            Ok(x) => x,
+            Err(e) => {
+                respond(&mut stream, "502 Bad Gateway", &json!({"ok": false, "stage": "upload", "err": e}));
+                return;
+            }
+        };
+        if !pt.contains("2000") {
+            respond(&mut stream, "502 Bad Gateway", &json!({"ok": false, "stage": "upload", "resp": pt.chars().take(300).collect::<String>()}));
+            return;
+        }
+        // ---- 4. CommitImageUpload ----
+        let cb = imgup::commit_body(&session_key);
+        let curl_url = imgup::commit_url(&service_id);
+        let (amz2, ymd2) = imgup::utc_stamps();
+        let sha = imgup::hex(&imgup::sha256(cb.as_bytes()));
+        let auth2 = imgup::sigv4("POST", &curl_url, cb.as_bytes(), &ak, &sk, &token, &amz2, &ymd2, true);
+        let hdrs = vec![
+            ("Authorization".to_string(), auth2),
+            ("x-amz-security-token".to_string(), token.clone()),
+            ("x-amz-date".to_string(), amz2.clone()),
+            ("x-amz-content-sha256".to_string(), sha),
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Cookie".to_string(), cookie.clone()),
+            ("User-Agent".to_string(), svc::UA.to_string()),
+        ];
+        let (cc, ct) = match imgup::curl(&curl_url, "POST", &hdrs, Some(cb.as_bytes()), 30) {
+            Ok(x) => x,
+            Err(e) => {
+                respond(&mut stream, "502 Bad Gateway", &json!({"ok": false, "stage": "commit", "err": e}));
+                return;
+            }
+        };
+        let cv: Value = serde_json::from_str(&ct).unwrap_or(json!({}));
+        let status = cv.pointer("/Result/Results/0/UriStatus").and_then(|x| x.as_i64()).unwrap_or(0);
+        if status != 2000 {
+            respond(&mut stream, "502 Bad Gateway", &json!({"ok": false, "stage": "commit", "http": cc, "resp": ct.chars().take(600).collect::<String>()}));
+            return;
+        }
+        let md5: String = cv
+            .pointer("/Result/PluginResult/0/ImageMd5")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let plug = cv
+            .pointer("/Result/PluginResult")
+            .and_then(|x| x.as_array())
+            .and_then(|a| a.get(0))
+            .cloned()
+            .unwrap_or(json!({}));
+        // ---- 5. 附件预处理（identifier 必须与 /send 的 attachment 一致）----
+        let identifier = svc::uuid4();
+        let mid = svc::uuid4();
+        let pre_gen = format!(
+            "{}{:03}",
+            imgup::now_secs(),
+            (imgup::crc32(bytes.as_slice()) % 1000) as u64
+        );
+        let pbody = svc::prehandle_body(&fname, &store_uri, md5.as_str(), bytes.len() as u64, &identifier, &mid, &pre_gen);
+        let purl = svc::prehandle_url(&svc::uuid4());
+        let mut pre_ok = false;
+        let mut pre_resp = String::new();
+        let (prtx, prrx) = mpsc::channel();
+        if tx.send(Job { req: svc::sign_payload(&purl, &pbody, &cookie), resp: prtx }).is_ok() {
+            if let Ok(Ok((surl, _))) = prrx.recv_timeout(Duration::from_secs(60)) {
+                let pv: Value = serde_json::from_str(&surl).unwrap_or(json!({}));
+                if let Some(u) = pv.get("url").and_then(|x| x.as_str()) {
+                    if u.contains("a_bogus=") {
+                        let hdrs = vec![
+                            ("Content-Type".to_string(), "application/json".to_string()),
+                            ("Referer".to_string(), "https://www.doubao.com/chat/".to_string()),
+                            ("Cookie".to_string(), cookie.clone()),
+                            ("User-Agent".to_string(), svc::UA.to_string()),
+                            ("agw-js-conv".to_string(), "str".to_string()),
+                        ];
+                        if let Ok((_pc2, pt2)) = imgup::curl(u, "POST", &hdrs, Some(pbody.as_bytes()), 30) {
+                            pre_resp = pt2.chars().take(300).collect::<String>();
+                            pre_ok = pbody.len() > 0 && pt2.contains("\"code\":0");
+                        }
+                    }
+                }
+            }
+        }
+        let _ = (&mid, &pre_gen);
+        respond(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "ok": true,
+                "identifier": identifier,
+                "pre_handle": pre_ok,
+                "pre_resp": pre_resp,
+                "uri": store_uri,
+                "name": fname,
+                "width": plug.get("ImageWidth").cloned().unwrap_or(json!(0)),
+                "height": plug.get("ImageHeight").cloned().unwrap_or(json!(0)),
+                "format": plug.get("ImageFormat").cloned().unwrap_or(json!("png")),
+                "md5": plug.get("ImageMd5").cloned().unwrap_or(json!("")),
+                "size": plug.get("ImageSize").cloned().unwrap_or(json!(bytes.len())),
+                "service_id": service_id,
+                "upload_host": host,
+                "total_ms": t0.elapsed().as_millis() as u64
+            }),
+        );
+        return;
+    }
+
     if is_post && path.starts_with("/send") {
         let t0 = std::time::Instant::now();
         let req: Value = match serde_json::from_slice::<Value>(&body) {
@@ -1054,13 +1327,14 @@ Cache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
             return;
         }
         let text = req.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-        if text.is_empty() {
-            respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": "missing text"}));
+        let imgs: Vec<Value> = req.get("images").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+        if text.is_empty() && imgs.is_empty() {
+            respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": "missing text/images"}));
             return;
         }
         let conv = req.get("conversation_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
         let tmo = req.get("timeout").and_then(|x| x.as_u64()).unwrap_or(150);
-        let (b, _mid) = svc::body_of(&conv, &text);
+        let (b, _mid) = svc::body_of_imgs(&conv, &text, &imgs);
         let url = svc::completion_url(&svc::uuid4());
         let cookie = match svc::cookie_header() {
             Ok(c) => c,
@@ -1284,6 +1558,28 @@ fn main() {
         std::thread::spawn(|| {
             devlink::start();
         });
+    }
+    // 纯设备保活模式：RT_API=0 或 RT_LISTEN=off 时不起 HTTP，只留 WS 保活（省端口与线程）
+    let api_off = std::env::var("RT_API")
+        .map(|v| {
+            let l = v.trim().to_ascii_lowercase();
+            l == "0" || l == "off" || l == "false" || l == "no"
+        })
+        .unwrap_or(false)
+        || std::env::var("RT_LISTEN")
+            .map(|v| {
+                let l = v.trim().to_ascii_lowercase();
+                l == "off" || l == "none" || l == "0"
+            })
+            .unwrap_or(false);
+    if api_off {
+        eprintln!(
+            "[rt-poc] RT_API=off：仅设备保活，不监听 HTTP（RT_DEVLINK={}）",
+            std::env::var("RT_DEVLINK").unwrap_or_else(|_| "0".to_string())
+        );
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
     }
     let state: Shared = Arc::new(Mutex::new(Stats::default()));
     let tx = spawn_js(state.clone());
