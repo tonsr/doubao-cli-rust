@@ -148,6 +148,20 @@ curl -s -X POST 127.0.0.1:8399/send -H 'content-type: application/json' \
   -d '{"text":"你好","timeout":120}' | head -c 400
 ```
 
+#### 签名白名单（要签新接口时看这里）
+
+`a_bogus` 由内嵌的 `bdms-sdk.js` 算，但**不是对所有 URL 生效**：`assets/entry.js` 里 `bdms.init({ aid: 497858, pageId: 26930, paths: [...] })` 的 `paths` 就是白名单，不在列表里的 path 直接原样返回（`/sign` 会回 `{"ok":false, url:<未改动>}`，耗时 1~2ms 一眼能看出来）。
+
+当前已注册：`/chat/completion`、`/alice/message/get_file_url`（换图片可访问 URL，实测 `code:0` 拿到 `main_url`；只要 `a_bogus`，不需要 `msToken`）。
+
+要签别的 web 接口，把 path 加进这个数组再重编即可：
+
+```sh
+sed -i "s#paths: \['/chat/completion','/alice/message/get_file_url'\]#paths: ['/chat/completion','/alice/message/get_file_url','/你的/path']#" assets/entry.js
+cargo build --release --features sign --bin rt-poc-sign   # assets 变更会被 build.rs 跟踪
+```
+
+
 ### 会话 / 历史 / 异步任务
 
 | 方法 | 路径 | 参数 | 说明 |
