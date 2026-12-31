@@ -85,7 +85,7 @@ jobs:
       # Windows 的 sign 版：QuickJS 用 mingw gcc 交叉编成 PE 静态库，
       # 由 build.rs 在 sign 特性下自动跑 qjs-build.sh（CC/AR 从环境变量取）。
       - name: 构建签名服务（Windows x86_64，gnu 工具链）
-        if: matrix.name == 'windows-x86_64-gnu' && env.ASSETS_KEY != ''
+        if: matrix.name == 'windows-x86_64-gnu'
         env:
           CC: x86_64-w64-mingw32-gcc
           AR: x86_64-w64-mingw32-ar
