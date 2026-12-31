@@ -1833,9 +1833,248 @@ fn do_install(tx: Sender<Job>, force: bool) -> i32 {
     0
 }
 
+// ==================== 扫码登录：rt-poc-sign --login ====================
+//
+// 用途：给这台机器生成一套自洽的 web 身份 —— fp(=s_v_web_id) + cookie。
+// 关键契约：query 里的 fp 必须等于 cookie 里的 s_v_web_id，否则服务端直接回
+// shark_admin verify；所以 fp 必须由登录流程生成并落盘，不能拿别人的旧值。
+
+const LOGIN_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+const LOGIN_NEXT: &str = "https%3A%2F%2Fwww.doubao.com%2Fchat%2F";
+const LOGIN_SERVICE: &str = "https%3A%2F%2Fwww.doubao.com";
+const LOGIN_BASE: &str = "https://www.doubao.com/passport/web";
+
+fn rand_alnum(n: usize) -> String {
+    const T: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut b = vec![0u8; n];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut b);
+    }
+    b.iter().map(|x| T[(*x as usize) % T.len()] as char).collect()
+}
+
+/// curl -i：返回 (汇总响应头, body)
+fn http_get_full(url: &str, cookie: Option<&str>, timeout: u64) -> Result<(String, String), String> {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.arg("-sS")
+        .arg("-i")
+        .arg("--max-time")
+        .arg(timeout.to_string())
+        .arg("-A")
+        .arg(LOGIN_UA)
+        .arg("-H")
+        .arg("Referer: https://www.doubao.com/")
+        .arg("-H")
+        .arg("Accept: application/json, text/plain, */*");
+    if let Some(c) = cookie {
+        cmd.arg("-H").arg(format!("Cookie: {c}"));
+    }
+    cmd.arg(url);
+    let out = cmd.output().map_err(|e| format!("curl: {e}"))?;
+    let s = String::from_utf8_lossy(&out.stdout).to_string();
+    match s.find("\r\n\r\n") {
+        Some(i) => Ok((s[..i].to_string(), s[i + 4..].to_string())),
+        None => Ok((String::new(), s)),
+    }
+}
+
+fn login_run() -> i32 {
+    let p = platform::paths();
+    let _ = std::fs::create_dir_all(p.dir);
+    let fp = format!("verify_{}", rand_alnum(24));
+
+    // 1) 取二维码
+    let url = format!(
+        "{LOGIN_BASE}/get_qrcode/?aid=497858&next={LOGIN_NEXT}&service={LOGIN_SERVICE}\
+&fp={fp}&s_v_web_id={fp}&language=zh&account_sdk_source=web"
+    );
+    let (_h, body) = match http_get_full(&url, None, 20) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[login] 取二维码失败：{e}");
+            return 2;
+        }
+    };
+    let v: Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[login] 二维码响应不是 JSON：{e} :: {}", body.chars().take(200).collect::<String>());
+            return 2;
+        }
+    };
+    let d = v.get("data").cloned().unwrap_or(json!({}));
+    let token = d.get("token").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if token.is_empty() {
+        eprintln!("[login] 没有 token：{}", d.to_string().chars().take(200).collect::<String>());
+        return 2;
+    }
+    let qr = d.get("qrcode").and_then(|x| x.as_str()).unwrap_or("");
+    let png = format!("{}/qr.png", p.dir);
+    if let Some(b64) = qr.strip_prefix("data:image/png;base64,") {
+        let bytes = imgup::b64d(b64);
+        if let Err(e) = std::fs::write(&png, &bytes) {
+            eprintln!("[login] 写二维码失败：{e}");
+        } else {
+            println!("[login] 二维码已保存 {} （{}B）", png, bytes.len());
+        }
+    } else {
+        println!("[login] 未拿到内联二维码，用下面的链接扫");
+    }
+    println!(
+        "[login] 扫码链接：{}",
+        d.get("qrcode_index_url").and_then(|x| x.as_str()).unwrap_or("")
+    );
+    println!("[login] fp(s_v_web_id)={fp}");
+    println!("[login] 等待扫码…（用手机抖音 App 扫，别关进程）");
+
+    // 2) 轮询
+    let exp = d.get("expire_time").and_then(|x| x.as_u64()).unwrap_or(300);
+    let mut last = String::new();
+    let mut redirect = String::new();
+    for _ in 0..(exp.min(600) / 2 + 1) {
+        let u = format!(
+            "{LOGIN_BASE}/check_qrconnect/?aid=497858&token={token}&next={LOGIN_NEXT}\
+&service={LOGIN_SERVICE}&fp={fp}&s_v_web_id={fp}&language=zh&account_sdk_source=web"
+        );
+        if let Ok((_h, b)) = http_get_full(&u, None, 12) {
+            if let Ok(v) = serde_json::from_str::<Value>(&b) {
+                let dd = v.get("data").cloned().unwrap_or(json!({}));
+                let st = dd
+                    .get("status")
+                    .map(|x| x.to_string().trim_matches('"').to_string())
+                    .unwrap_or_default();
+                let rd = dd
+                    .get("redirect_url")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if st != last {
+                    println!("[login] 状态 -> {st}");
+                    last = st.clone();
+                }
+                if !rd.is_empty() {
+                    redirect = rd;
+                    println!("[login] 已确认登录，redirect_url={}", redirect.chars().take(120).collect::<String>());
+                    break;
+                }
+                // 有些端直接给 cookie 字段
+                if let Some(ck) = dd.get("cookie").and_then(|x| x.as_str()) {
+                    println!("[login] 服务端返回 cookie 字段（{}B），尝试落盘", ck.len());
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    if redirect.is_empty() {
+        eprintln!("[login] 没有拿到 redirect_url：可能超时或没扫完；重跑 --login 再来");
+        return 3;
+    }
+
+    // 3) 跟随 redirect 抓 Set-Cookie
+    let (_h2, _b2) = match http_get_full(&redirect, None, 20) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[login] 跟 redirect 失败：{e}");
+            return 4;
+        }
+    };
+    // http_get_full 只返回最后一段头，改用完整抓取
+    let mut cmd = std::process::Command::new("curl");
+    cmd.arg("-sS")
+        .arg("-i")
+        .arg("-L")
+        .arg("--max-time")
+        .arg("20")
+        .arg("-A")
+        .arg(LOGIN_UA)
+        .arg(&redirect);
+    let out = match cmd.output() {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("[login] curl redirect: {e}");
+            return 4;
+        }
+    };
+    let raw = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut cookies: Vec<Value> = Vec::new();
+    for line in raw.lines() {
+        let l = line.trim_end_matches('\r');
+        if l.len() > 12 && l[..11].eq_ignore_ascii_case("set-cookie:") {
+            let kv = l[11..].trim();
+            let kv = kv.split(';').next().unwrap_or("").trim();
+            if let Some(eq) = kv.find('=') {
+                let (n, val) = (&kv[..eq], &kv[eq + 1..]);
+                if !n.is_empty() && !val.is_empty() {
+                    cookies.push(json!({"name": n, "value": val}));
+                }
+            }
+        }
+    }
+    if cookies.is_empty() {
+        eprintln!("[login] redirect 没带回 Set-Cookie；登录未真正完成");
+        return 5;
+    }
+    // 合并已有 cookie（新的覆盖旧的），并补上 fp 作为 s_v_web_id
+    let mut merged: Vec<Value> = Vec::new();
+    if let Ok(t) = std::fs::read_to_string(svc::cookie_file()) {
+        if let Ok(Value::Array(old)) = serde_json::from_str::<Value>(&t) {
+            merged = old;
+        }
+    }
+    let mut names: Vec<String> = Vec::new();
+    for c in &cookies {
+        let n = c.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if n.is_empty() {
+            continue;
+        }
+        merged.retain(|m| m.get("name").and_then(|x| x.as_str()) != Some(n.as_str()));
+        merged.push(c.clone());
+        names.push(n);
+    }
+    merged.retain(|m| m.get("name").and_then(|x| x.as_str()) != Some("s_v_web_id"));
+    merged.push(json!({"name": "s_v_web_id", "value": fp}));
+    let ckf = svc::cookie_file();
+    if let Some(dir) = std::path::Path::new(&ckf).parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&ckf, serde_json::to_string(&merged).unwrap_or_default()) {
+        eprintln!("[login] 写 cookie 失败：{e}");
+        return 6;
+    }
+    println!("[login] cookie 已写入 {} （{} 项，含 s_v_web_id）", ckf, merged.len());
+    println!("[login] 新增/更新字段：{:?}", names);
+
+    // 4) 落 fp，并同步 apiq.txt（devlink 的 web 身份）
+    let _ = std::fs::write(crate::platform::devlink_file("fp.txt"), &fp);
+    let apiq = std::fs::read_to_string(p.apiq).unwrap_or_default();
+    if !apiq.is_empty() {
+        let mut parts: Vec<String> = apiq
+            .split('&')
+            .map(|s| {
+                if s.starts_with("fp=") || s.starts_with("s_v_web_id=") {
+                    format!("fp={fp}")
+                } else {
+                    s.to_string()
+                }
+            })
+            .collect();
+        if !parts.iter().any(|s| s.starts_with("s_v_web_id=")) {
+            parts.push(format!("s_v_web_id={fp}"));
+        }
+        let _ = std::fs::write(p.apiq, parts.join("&"));
+        println!("[login] apiq.txt 的 fp/s_v_web_id 已对齐");
+    }
+    println!("[login] 完成。下一步：rt-poc-sign --install（或直接发消息验证不再 verify）");
+    0
+}
+
 fn main() {
     // 控制口令（一次性执行后退出）：api on|off、exec on|off、status
     let a: Vec<String> = std::env::args().collect();
+    if matches!(a.get(1).map(|s| s.as_str()), Some("login") | Some("--login")) {
+        std::process::exit(login_run());
+    }
     if matches!(a.get(1).map(|s| s.as_str()), Some("install") | Some("--install")) {
         let force = a.iter().any(|x| x == "--force" || x == "-f");
         let state: Shared = Arc::new(Mutex::new(Stats::default()));
