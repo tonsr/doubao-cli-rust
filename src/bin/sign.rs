@@ -1565,9 +1565,194 @@ fn warn_home(d: &std::path::Path) -> String {
     }
 }
 
+// ==================== 新环境安装：rt-poc-sign --install ====================
+//
+// 思路：本机没有真 device_id（自造 id 上不了 WS 网关），而 device_register 需要
+// x-argus，只有官方 CLI 能发。所以把"注册"这一步外包给云电脑上的 Agent，
+// 用 /chat/completion 新建一个会话把内置提示词发出去，云电脑在注册机上跑一次
+// 官方 CLI，把 device_id / pc_uuid / device_name 以固定标记回传；本机解析后落盘，
+// 再把自己拉起来上线。
+
+const INSTALL_PROMPT: &str = "\
+【rt-poc 装机任务｜只做代注册，别做别的】
+
+你在云电脑上，有 Bash。任务：为远端一台新机器代注册一个豆包执行器 device_id。
+
+注册机坐标（固定，按这个走，不要另装 CLI、不要重新扫码）：
+- 注册机 192.168.1.41（老登，Armbian），root 用户
+- 官方 CLI 跑在 podman 容器 dbcli 里：podman exec dbcli bash
+- 注册机 HOME=/media/storage/doubao-cli-arm64/home/mh30
+- cookie 已在该 HOME 的 .local/share/doubao_cli 下，直接用
+
+步骤：
+1) 生成新 pc_uuid：uuid4 去掉连字符，32 位小写 hex
+2) 删除 $HOME/.local/share/doubao_cli/aha_net/ttnet/tt_net_config.config
+3) 串行启动官方 doubao-cli（一次只跑一个），等 device_register 完成
+4) 从 $HOME/.local/share/doubao_cli/aha_net/ttnet/tt_net_config.config 读出
+   device_id（该文件 80 字节，形如 device_id&#*<id>@$*tnc_etag&#*<etag>@$*）
+5) 同一台注册机两次注册间隔至少 120 秒；禁止同一 device_id 多实例并发
+
+硬性输出要求：只输出下面三行，无解释、无 markdown、无代码块：
+RT_DEVICE_ID=<device_id>
+RT_PC_UUID=<pc_uuid>
+RT_DEV_NAME=<机器名，例如 rt-poc-53c>
+
+任一步失败，只输出一行：RT_FAIL=<原因>
+若无法访问注册机，只输出：RT_FAIL=no-registrar
+";
+
+/// 从回复正文里抓 "KEY=值"（允许被 markdown 包裹）
+fn pick(t: &str, key: &str) -> Option<String> {
+    let i = t.find(key)?;
+    let rest = &t[i + key.len()..];
+    let v: String = rest
+        .trim_start_matches('`')
+        .chars()
+        .take_while(|c| !c.is_whitespace() && *c != '`' && *c != '<' && *c != '，' && *c != ',')
+        .collect();
+    let v = v.trim_matches('"').trim().to_string();
+    if v.is_empty() {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+/// 复用 /send 的签名链路发一条纯文本，返回 send_sse 的完整结果
+fn send_text(tx: &Sender<Job>, text: &str, tmo: u64) -> Result<Value, String> {
+    let (b, _mid) = svc::body_of_imgs("", text, &[]);
+    let url = svc::completion_url(&svc::uuid4());
+    let cookie = svc::cookie_header()?;
+    let (rtx, rrx) = mpsc::channel();
+    tx.send(Job { req: svc::sign_payload(&url, &b, &cookie), resp: rtx })
+        .map_err(|_| "签名线程已退出".to_string())?;
+    let signed = match rrx.recv_timeout(Duration::from_secs(180)) {
+        Ok(Ok((out, ms))) => {
+            let parsed: Value = serde_json::from_str(&out).unwrap_or(json!({}));
+            match parsed.get("url").and_then(|x| x.as_str()) {
+                Some(u) if u.contains("a_bogus=") => (u.to_string(), ms),
+                _ => {
+                    return Err(format!(
+                        "签名无 a_bogus: {}",
+                        out.chars().take(160).collect::<String>()
+                    ))
+                }
+            }
+        }
+        Ok(Err(e)) => return Err(format!("签名失败: {e}")),
+        Err(_) => return Err("签名超时".into()),
+    };
+    let (surl, _ms) = signed;
+    Ok(svc::send_sse(&surl, &b, tmo))
+}
+
+fn do_install(tx: Sender<Job>, force: bool) -> i32 {
+    let p = platform::paths();
+    let _ = std::fs::create_dir_all(p.dir);
+
+    // 1) 已经有真 device_id 就不再注册，幂等
+    if !force {
+        if let Ok(t) = std::fs::read_to_string(p.dev) {
+            let s = t.trim().to_string();
+            if s.len() >= 10 && s.len() <= 20 && s.chars().all(|c| c.is_ascii_digit()) {
+                println!("[install] 已安装 device_id={s}（重新注册加 --force）");
+                println!("[install] 直接起进程即可：RT_DEVLINK=1 RT_HOME={} <exe>", p.home);
+                return 0;
+            }
+        }
+    }
+
+    // 2) cookie 是硬前提
+    if let Err(e) = svc::cookie_header() {
+        eprintln!("[install] 没有可用 cookie：{e}");
+        eprintln!(
+            "[install] 登录文件默认在 {}/doubao-svc/cookies.json，可用 RT_COOKIE_FILE 覆盖",
+            p.home
+        );
+        return 2;
+    }
+
+    // 3) 交给云电脑代注册
+    let tmo = std::env::var("RT_INSTALL_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(600);
+    println!("[install] 新建会话，交给云电脑代注册（最长等 {tmo}s）…");
+    let res = match send_text(&tx, INSTALL_PROMPT, tmo) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[install] 发送失败：{e}");
+            return 3;
+        }
+    };
+    let text = res.get("text").and_then(|x| x.as_str()).unwrap_or("");
+    let conv = res.get("conversation_id").and_then(|x| x.as_str()).unwrap_or("");
+    println!("[install] 会话 {} 回复 {} 字", conv, text.chars().count());
+
+    if let Some(f) = pick(text, "RT_FAIL=") {
+        eprintln!("[install] 云电脑回报失败：{f}");
+        eprintln!("[install] 原始回复尾部：{}", text.chars().rev().take(400).collect::<String>().chars().rev().collect::<String>());
+        return 4;
+    }
+    let id = match pick(text, "RT_DEVICE_ID=") {
+        Some(v) if v.chars().all(|c| c.is_ascii_digit()) && v.len() >= 10 => v,
+        _ => {
+            eprintln!("[install] 回复里没有合法的 RT_DEVICE_ID");
+            eprintln!("[install] 原始回复：{}", text.chars().take(600).collect::<String>());
+            return 5;
+        }
+    };
+    let pcu = pick(text, "RT_PC_UUID=").filter(|v| v.len() == 32);
+    let name = pick(text, "RT_DEV_NAME=");
+
+    // 4) 落盘：dev.txt + pc_uuid.txt + devname.txt
+    if let Err(e) = std::fs::write(p.dev, &id) {
+        eprintln!("[install] 写 {} 失败：{e}", p.dev);
+        return 6;
+    }
+    if let Some(ref u) = pcu {
+        let _ = std::fs::write(p.pcuuid, u);
+    }
+    if let Some(ref n) = name {
+        let _ = std::fs::write(p.devname, n);
+    }
+    println!("[install] 已写入 device_id={id}");
+    if let Some(ref u) = pcu {
+        println!("[install] 已写入 pc_uuid={u}");
+    }
+    if let Some(ref n) = name {
+        println!("[install] 已写入 device_name={n}");
+    }
+
+    // 5) 拉起守护（脱离当前进程，装完这条命令就结束）
+    let exe = std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default();
+    if cfg!(windows) {
+        println!("[install] 请手动启动：set RT_DEVLINK=1 && {exe}");
+        return 0;
+    }
+    let logf = format!("{}/single.log", p.home);
+    let cmd = format!(
+        "RT_DEVLINK=1 setsid nohup {exe} >> {logf} 2>&1 & echo $!"
+    );
+    let (code, out, err) = platform::run_command(&cmd, Some(std::path::Path::new(p.home)));
+    if code != 0 {
+        eprintln!("[install] 拉起守护失败 rc={code} {err}");
+        return 7;
+    }
+    println!("[install] 守护已拉起 pid={} 日志={logf}", out.trim());
+    println!("[install] 上线确认：rt-poc-sign status / tail -f {}/devlink/devlink.log", p.home);
+    0
+}
+
 fn main() {
     // 控制口令（一次性执行后退出）：api on|off、exec on|off、status
     let a: Vec<String> = std::env::args().collect();
+    if matches!(a.get(1).map(|s| s.as_str()), Some("install") | Some("--install")) {
+        let force = a.iter().any(|x| x == "--force" || x == "-f");
+        let state: Shared = Arc::new(Mutex::new(Stats::default()));
+        let tx = spawn_js(state);
+        std::process::exit(do_install(tx, force));
+    }
     if let Some(sub) = a.get(1).map(|s| s.as_str()) {
         let on = matches!(a.get(2).map(|s| s.as_str()), Some("on") | Some("1") | Some("true"));
         match sub {
