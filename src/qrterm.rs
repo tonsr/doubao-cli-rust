@@ -420,6 +420,7 @@ pub fn to_art(img: &Img) -> Result<String, String> {
         let y = (((r as f64 + 0.5) * sy) as usize).min(img.h - 1);
         dark(x, y)
     };
+    let invert = std::env::var("RT_QR_FORCE_DARK").is_ok();
     let mut out = String::new();
     let pad = " ".repeat(n + 2);
     out.push_str(&pad);
@@ -430,11 +431,24 @@ pub fn to_art(img: &Img) -> Result<String, String> {
         for c in 0..n {
             let up = cell(r, c);
             let dn = if r + 1 < n { cell(r + 1, c) } else { false };
-            out.push(match (up, dn) {
+            let ch = match (up, dn) {
                 (true, true) => '█',
                 (true, false) => '▀',
                 (false, true) => '▄',
                 (false, false) => ' ',
+            };
+            // 默认输出"反色"版：深色终端里黑块显示为空白、亮块为实心，手机能扫；
+            // 浅色终端或扫不动时设 RT_QR_INVERT=1 换成正色（黑块=实心）。
+            out.push(if invert {
+                ch
+            } else {
+                match ch {
+                    '█' => ' ',
+                    ' ' => '█',
+                    '▀' => '▄',
+                    '▄' => '▀',
+                    c => c,
+                }
             });
         }
         out.push(' ');

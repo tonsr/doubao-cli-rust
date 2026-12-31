@@ -2167,29 +2167,52 @@ fn login_run() -> i32 {
 &service={LOGIN_SERVICE}&fp={fp}&s_v_web_id={fp}&language=zh&account_sdk_source=web"
         );
         if let Ok((_h, b)) = http_get_full(&u, None, 12) {
-            if let Ok(v) = serde_json::from_str::<Value>(&b) {
-                let dd = v.get("data").cloned().unwrap_or(json!({}));
-                let st = dd
-                    .get("status")
-                    .map(|x| x.to_string().trim_matches('"').to_string())
-                    .unwrap_or_default();
-                let rd = dd
-                    .get("redirect_url")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if st != last {
-                    println!("[login] 状态 -> {st}");
-                    last = st.clone();
+            let short: String = b.chars().take(400).collect();
+            if std::env::var("RT_LOGIN_DEBUG").is_ok() {
+                eprintln!("[login] raw: {short}");
+            }
+            match serde_json::from_str::<Value>(&b) {
+                Ok(v) => {
+                    let dd = v.get("data").cloned().unwrap_or(json!({}));
+                    let st = dd
+                        .get("status")
+                        .map(|x| x.to_string().trim_matches('"').to_string())
+                        .unwrap_or_default();
+                    // 不同端字段名不一样，挨个试
+                    let rd = ["redirect_url", "redirect", "url"]
+                        .iter()
+                        .find_map(|k| dd.get(*k).and_then(|x| x.as_str()))
+                        .unwrap_or("")
+                        .to_string();
+                    if st != last {
+                        println!("[login] 状态 -> {st}");
+                        if st.is_empty() {
+                            let body = serde_json::to_string(&dd).unwrap_or_default();
+                            eprintln!("[login] data 为空字段，原始 data={}", body.chars().take(300).collect::<String>());
+                        } else if st == "scanned" {
+                            println!("[login] 已扫码，等手机端点「确认登录」");
+                        }
+                        last = st.clone();
+                    }
+                    if !rd.is_empty() {
+                        redirect = rd;
+                        println!("[login] 已确认登录，redirect_url={}", redirect.chars().take(120).collect::<String>());
+                        break;
+                    }
+                    // 兜底：没有 redirect 但服务端已经把凭证塞回来了
+                    for k in ["ticket", "token", "sessionid", "set_cookie", "cookie", "st"] {
+                        if let Some(x) = dd.get(k).and_then(|v| v.as_str()) {
+                            if !x.is_empty() {
+                                eprintln!("[login] data 里出现 {k}（{}B）", x.len());
+                            }
+                        }
+                    }
                 }
-                if !rd.is_empty() {
-                    redirect = rd;
-                    println!("[login] 已确认登录，redirect_url={}", redirect.chars().take(120).collect::<String>());
-                    break;
-                }
-                // 有些端直接给 cookie 字段
-                if let Some(ck) = dd.get("cookie").and_then(|x| x.as_str()) {
-                    println!("[login] 服务端返回 cookie 字段（{}B），尝试落盘", ck.len());
+                Err(_) => {
+                    if last != "__raw__" {
+                        eprintln!("[login] 非 JSON 响应：{short}");
+                        last = "__raw__".to_string();
+                    }
                 }
             }
         }
