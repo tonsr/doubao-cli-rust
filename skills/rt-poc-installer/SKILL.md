@@ -19,7 +19,7 @@ RT_HOME=/opt/rt-poc ./rt-poc --login       # 只扫码拿 cookie / ck
 ./rt-poc qr [png路径]                       # 把已落盘的二维码渲染成终端字符画
 ```
 
-`rt-poc-sign` 是**可选增强版**（仅 Unix 能编），多出来的是本地 HTTP API（8399）和
+`rt-poc-sign` 是**增强版**（Linux / macOS / Windows-mingw 都能编），多出来的是本地 HTTP API（8399）、`/sign`、`send` 和
 `sessions` / `history` / `send` 会话接口；安装、登录、执行器功能两边一致。
 Windows / musl 编不了内嵌 QuickJS，只有 `rt-poc`，但**不影响安装与扫码**。
 

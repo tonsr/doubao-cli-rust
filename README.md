@@ -202,9 +202,11 @@ rt-poc-sign status       # device_id / api / exec / pid / listen / dir
 | 二进制 | 包含 | 用途 |
 |---|---|---|
 | `rt-poc` | devlink 执行器 + `--install` / `--login` / `qr` | **主程序，全平台**（Windows / musl 也只有它，安装和扫码都能用） |
-| `rt-poc-sign` | 上面全部 + 本地 HTTP API + QuickJS 签名 + `sessions`/`history`/`send` | 可选增强，仅 Unix 能编（需 C 工具链） |
+| `rt-poc-sign` | 上面全部 + 本地 HTTP API + QuickJS 签名 + `send` | Linux / macOS / **Windows（mingw 交叉编）** 都能出；需 C 工具链编 QuickJS |
 
-签名用的豆包前端 JS 不入库（第三方产物），构建时 `build.rs` 会写占位文件；要用真签名就把文件放到 `assets/` 再编。
+`--install` / `--login` / `qr` **两个 bin 都有**；`sessions` / `history` 走纯 cookie、**本体 `rt-poc` 就能用**（含 Windows），不需要 QuickJS。
+
+签名用的豆包前端 JS 是第三方产物，仓库里只放 AES 密文 `assets/private.enc`（密钥在 CI secret `ASSETS_KEY`）；本地要用真签名就把 `bdms-sdk.js`、`entry.js` 放进 `assets/` 再编，没有时 `build.rs` 会写占位文件。
 单纯做设备保活用 `rt-poc` 就够，`rt-poc-sign` 加 `RT_API=0` 起也是同样的行为。
 
 ### 下载（GitHub Release）
@@ -224,7 +226,8 @@ rt-poc-<tag>/
   bin/rt-poc-linux-x86_64           纯执行器
   bin/rt-poc-linux-x86_64-musl      纯执行器（静态）
   bin/rt-poc-linux-armv7            纯执行器（armv7 glibc）
-  bin/rt-poc-windows-x86_64.exe     纯执行器（Windows 编不出内嵌 QuickJS）
+  bin/rt-poc-windows-x86_64.exe     纯执行器（Windows msvc）
+  bin/rt-poc-sign-windows-x86_64.exe  带内嵌 QuickJS（Windows mingw 交叉编）
   install.sh   README.md   SHA256SUMS
 ```
 
@@ -240,7 +243,7 @@ tar xzf "rt-poc-$TAG.tar.gz" && cd "rt-poc-$TAG"
 RT_HOME=/opt/rt-poc ./rt-poc --install   # 没 ck 时终端直接打印登录二维码
 ```
 
-> `--install` / `--login` / `qr` 在 **`rt-poc*` 每一份里都有**（本体自带，不需要 QuickJS）。`rt-poc-sign*` 只是多了 HTTP API 与会话接口。
+> `--install` / `--login` / `qr` / `sessions` / `history` 在 **`rt-poc*` 每一份里都有**（纯 cookie + 终端渲染，不需要 QuickJS，Windows 也有）。`rt-poc-sign*` 多的是本地 HTTP API、`/sign`、`/send`、`api on|off`、`status`。
 
 > 预编译产物**已内嵌真实签名 JS**（构建机上存在、按合规要求不入库），下载即能 `POST /sign`、`POST /send`。从源码自己编时要先把 `bdms-sdk.js`、`entry.js` 放进 `assets/`，否则 build.rs 会写占位文件，`/sign` 报 `__signReq missing`。
 
@@ -252,10 +255,11 @@ RT_HOME=/opt/rt-poc ./rt-poc --install   # 没 ck 时终端直接打印登录二
 | linux x86_64 musl | `--target x86_64-unknown-linux-musl` | 静态二进制，适合丢进任意发行版 |
 | linux armv7 | `--target armv7-unknown-linux-musleabihf` | 需要 `gcc-arm-linux-gnueabihf` |
 | macOS x86_64 / arm64 | 原生 `cargo build` | 可用，`malloc_trim` 自动跳过 |
-| Windows x86_64 | `cargo build --release --bin rt-poc` | 只支持执行器；命令走 `cmd /C`；`sh`/`curl` 类辅助功能不可用 |
+| Windows x86_64 (msvc) | `cargo build --release --bin rt-poc` | 执行器 + `--install`/`--login`/`qr` + `sessions`/`history`；命令走 `cmd /C` |
+| Windows x86_64 (gnu) | `--target x86_64-pc-windows-gnu` + 见下 | 带内嵌 QuickJS 的 `rt-poc-sign.exe`：`apt install gcc-mingw-w64-x86-64`，`CC/AR=x86_64-w64-mingw32-*` 让 `build.rs` 重编 PE 版 `libqjs.a` |
 | Android armv7 / arm64 | NDK clang 交叉编译 | 见 [`docs/build.md`](docs/build.md)，注意 bionic 的 `strerror(11)="Try again"` |
 
-CI（`.github/workflows/build.yml`）在每个 `v*` tag 上只做两件事：编得动的平台编出 `rt-poc-*`（x86_64 gnu/musl、armv7 gnu、windows），然后把**仓库内已验证的 aarch64 / android-armv7 二合一**一起打进同一个 `rt-poc-<tag>.tar.gz`。所以发布只有这一个文件，架构不再拆开。
+CI（`.github/workflows/build.yml`）在每个 `v*` tag 上编 x86_64 gnu/musl、armv7 gnu、windows(msvc)、windows(gnu)、并带上仓库内已验证的 aarch64 / android-armv7 二合一，**Release 同时挂整包 `rt-poc-<tag>.tar.gz` 和每个平台的单文件**，按需取其一。
 
 ## 容器化
 

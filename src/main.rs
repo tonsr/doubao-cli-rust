@@ -3,7 +3,7 @@
 //! 三种跑法：
 //! 1. `RT_DEVLINK=1 rt-poc`  → 设备执行器常驻（上线、收命令、执行、回传），跨平台
 //! 2. `rt-poc devices [--json]` → 只查一次设备表（不建 WS、不常驻），排障用
-//! 3. 编译时带 `sign` 特性再跑另一个 bin `rt-poc-sign` → 内嵌 QuickJS 的签名服务（仅 Unix）
+//! 3. 编译时带 `sign` 特性再跑另一个 bin `rt-poc-sign` → 内嵌 QuickJS 的签名服务（Unix 原生、Windows 走 mingw 交叉编）
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -162,7 +162,7 @@ fn main() {
          remove-device <名字|device_id>  撤销设备控制权\n\
          run '<cmd>' [秒]                本地跑一条命令（排障，默认 180s）\n\
          send-result <tcid> <sandbox_id|-> <text...>   补发工具结果\n\n\
-         签名服务（可选构建 rt-poc-sign，需内嵌 QuickJS）：send / api / exec / status\n\n\
+         需内嵌 QuickJS 的子命令（rt-poc-sign 构建）：send / api / exec / status\n\n\
          会话类（本体即可，纯 cookie，Windows 也有）：sessions / history"
     );
     std::process::exit(2);
