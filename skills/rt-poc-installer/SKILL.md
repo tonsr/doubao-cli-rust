@@ -9,10 +9,21 @@ description: 把 rt-poc 设备执行器装到一台机器上，让这台机器�
 
 **只需一样东西：一份有效的账号 `ck`。** 其余全自动。
 
+## 先认清两个二进制
+
+| 程序 | 内容 | 子命令 |
+|---|---|---|
+| `rt-poc` | 纯设备执行器（跨平台，不含内嵌 QuickJS） | `devices` / `remove-device` / `run` / `send-result`；常驻靠 `RT_DEVLINK=1` |
+| `rt-poc-sign` | 二合一（设备保活 + 本地 HTTP API + 签名登录） | 以上全部，另加 `--install` / `--login` / `qr` / `sessions` / `history` / `send` |
+
+`--install`、`--login`、`qr` **只在 `rt-poc-sign` 里**，用 `rt-poc` 跑这三个会直接报"该子命令属于签名服务程序"。
+Windows 与 musl 构建编不了内嵌 QuickJS，因此只有 `rt-poc`：要登录拿 ck 请在 Linux/Android 上跑
+`rt-poc-sign --login`，再把 `<RT_HOME>/devlink/ck.txt` 拷到目标机同名路径（ck 与 device_id 不绑定）。
+
 ## 一条命令装完
 
 ```sh
-RT_HOME=/opt/rt-poc ./rt-poc --install
+RT_HOME=/opt/rt-poc ./rt-poc-sign --install
 ```
 
 `--install` 内部依次做完：`ck` 落进 `devlink/ck.txt` → 生成 16 位 `device_id` 和 32 位 `pc_uuid` → 补 `apiq.txt` 模板 → 拉起守护 → 自检 `report_device` 是否 `code 0`。
@@ -30,9 +41,9 @@ RT_HOME=/opt/rt-poc ./rt-poc --install
 1. **本机已有 rt-poc**：直接复用它的 `<安装目录>/devlink/ck.txt`，零成本。
 2. **手头有 cookies.json / 原始 cookie 串**：
    ```sh
-   RT_COOKIE_FILE=/path/cookies.json ./rt-poc --install
+   RT_COOKIE_FILE=/path/cookies.json ./rt-poc-sign --install
    # 或
-   RT_INSTALL_CK='sessionid=...; sid_tt=...; ...' ./rt-poc --install
+   RT_INSTALL_CK='sessionid=...; sid_tt=...; ...' ./rt-poc-sign --install
    ```
 3. **本机只有 web cookie、没有 ck**（第三方用户最常见的起点）：`--install` 默认把这活交给云电脑——
    新建一个会话，请对端在云电脑上装官方 `doubao-cli`、把这份 cookie 注入成登录态、把 `pc_uuid` 改成
@@ -40,16 +51,16 @@ RT_HOME=/opt/rt-poc ./rt-poc --install
    云电脑失败或超时会自动回落成"直接拿这份 cookie 当 ck"（实测 ck 与 device_id / pc_uuid 不绑定）。
    想跳过云电脑这一步：`RT_INSTALL_SKIP_CLOUD=1`。
 
-4. **什么都没有**（裸机器，最常见）：直接 `./rt-poc --install` 就行，它会把登录二维码**打成终端字符画**，
+4. **什么都没有**（裸机器，最常见）：直接 `./rt-poc-sign --install` 就行，它会把登录二维码**打成终端字符画**，
    用手机豆包/抖音扫控制台里的码，扫完自动接着装，全程不需要离开终端、也不需要看图。
 
    ```sh
-   ./rt-poc --install
+   ./rt-poc-sign --install
    ```
    - 码是 29~41 模块的等宽字符画（`▀ ▄ █` 半块渲染），**请用等宽字体、不要缩放/换行**；深色终端里
      黑块显示为空白、亮块显示为实心，也能扫；实在扫不动就复制下面打印的 `扫码链接` 或 `devlink/qr.png`。
    - 有效期 2~3 分钟，过期就重跑 `--install`（会重新出码）；`error_code 2156 服务繁忙` 是并发出码撞了，等几秒再来。
-   - 想只出码不装：`./rt-poc --login`；想看已落盘的码：`./rt-poc qr [png路径]`。
+   - 想只出码不装：`./rt-poc-sign --login`；想看已落盘的码：`./rt-poc-sign qr [png路径]`。
    - 明确不希望安装器自己出码（比如批量部署、CI）：`RT_INSTALL_NO_LOGIN=1`，它会退回提示三种手工入口。
 
 ## 环境变量

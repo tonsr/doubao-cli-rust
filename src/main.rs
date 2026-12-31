@@ -159,23 +159,51 @@ fn main() {
         return;
     }
 
-    let devlink_on = std::env::var("RT_DEVLINK")
-        .map(|v| v == "1" || v == "true")
-        .unwrap_or(false);
+    let home = rtpoc::platform::home_str();
+    let unknown = args.get(1).cloned();
 
-    if devlink_on {
-        rtpoc::devlink::start();
+    // `--login` / `--install` / `qr` 只存在于签名服务 bin（rt-poc-sign），先单独指路
+    if matches!(
+        unknown.as_deref(),
+        Some("--login") | Some("-login") | Some("login")
+            | Some("--install") | Some("install")
+            | Some("qr") | Some("--qr")
+    ) {
+        let a = unknown.as_deref().unwrap_or("");
+        eprintln!(
+            "[rt-poc] `{a}` 是签名服务程序的子命令，rt-poc 本体没有。\n\
+             Linux / Android：  RT_HOME={home} rt-poc-sign {a}\n\
+             Windows / musl：   构建里没有内嵌 QuickJS，扫码登录不可用；\n\
+             可把别的机器生成的 {home}/devlink/ck.txt 拷到本机同名路径复用（ck 与 device_id 不绑定）。"
+        );
+        std::process::exit(3);
+    }
+
+    if let Some(u) = unknown.as_deref() {
+        eprintln!("[rt-poc] 未知子命令：{u}");
+    } else {
+        let devlink_on = std::env::var("RT_DEVLINK")
+            .map(|v| v == "1" || v == "true")
+            .unwrap_or(false);
+        if devlink_on {
+            rtpoc::devlink::start();
+        }
+        eprintln!("[rt-poc] 未设置 RT_DEVLINK=1。");
     }
 
     eprintln!(
-        "[rt-poc] 未设置 RT_DEVLINK=1。\n\
-         设备执行模式：  RT_DEVLINK=1 RT_HOME={} rt-poc\n\
-         查设备表：      rt-poc devices [--json]
-         撤销设备控制权：rt-poc remove-device <设备名|device_id>\n\
-         本地跑一条命令：rt-poc run '<cmd>' [timeout_secs]\n\
-         补发工具结果：  rt-poc send-result <tcid> <sandbox_id|-> <text...>\n\
-         签名服务（需 sign 特性构建）：  rt-poc-sign",
-        rtpoc::platform::home_str()
+        "用法：rt-poc <子命令>\n\n\
+         设备执行器（跨平台，纯执行器构建不含内嵌 QuickJS）\n\
+         常驻执行                        RT_DEVLINK=1 RT_HOME={home} rt-poc\n\
+         devices [--json]                列出已知设备\n\
+         remove-device <名字|device_id>  撤销设备控制权\n\
+         run '<cmd>' [秒]                本地跑一条命令（排障，默认 180s）\n\
+         send-result <tcid> <sandbox_id|-> <text...>   补发工具结果\n\n\
+         签名服务（独立程序 rt-poc-sign，sign 特性构建，仅 Unix）\n\
+         --login          扫码登录拿 ck\n\
+         --install        自举安装（无 ck 时终端直接打印二维码）\n\
+         qr <qr.png>      把二维码 PNG 渲染成终端字符画\n\
+         sessions / history / send       会话与消息接口"
     );
     std::process::exit(2);
 }

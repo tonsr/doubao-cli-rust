@@ -64,7 +64,7 @@ BODY_FILE="$(mktemp)"
   echo "curl -fsSL https://raw.githubusercontent.com/$REPO/HEAD/skills/rt-poc-installer/install.sh | bash"
   echo '```'
   echo
-  echo "或直接下载对应二进制：无 ck 时跑 \`./rt-poc --install\` 会在终端打印登录二维码。"
+  echo "或直接下载对应二进制：无 ck 时跑 \`./rt-poc-sign --install\` 会在终端打印登录二维码。"
 } > "$BODY_FILE"
 
 # 4. 建或复用 release
