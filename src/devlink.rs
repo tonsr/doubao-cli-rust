@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::pbbp2;
 use crate::platform;
+use crate::svc;
 use crate::wss;
 
 const HOST: &str = "wss100-normal.doubao.com";
@@ -1713,6 +1714,12 @@ fn handle_dispatch(frame: &pbbp2::Frame) {
     let mid = frame.header(":x_frontier_msg_id");
     let txt = frame.payload_str();
     if mid.starts_with("send_command_result:") {
+        // 对端对我方发出的 dispatch 的回执（300 回 301，其余回同号）：落日志便于核对
+        log(&format!(
+            "<<< dispatch 回执 {} payload={}",
+            mid,
+            txt.chars().take(900).collect::<String>()
+        ));
         return;
     }
     let pl: Value = match serde_json::from_str(&txt) {
@@ -1749,6 +1756,68 @@ fn handle_dispatch(frame: &pbbp2::Frame) {
         });
         reply(&cid, &resp);
         log("<<< 已回 get_meta_response（空 skills）");
+        return;
+    }
+
+    if cmd == 300 && !cid.is_empty() {
+        // COMPLETION_REQUEST：别的设备把一整个聊天请求派过来，让本机用自己的 cookie 跑到完再回 301。
+        // 跑一次几十秒，必须独立线程，别堵 WS 读循环。
+        let cr = pl
+            .get("body")
+            .and_then(|b| b.get("completion_request"))
+            .cloned()
+            .unwrap_or(json!({}));
+        let ver = match cr.get("version") {
+            Some(Value::String(s)) => s.clone(),
+            Some(v) => v.to_string(),
+            None => String::new(),
+        };
+        let uplink = cr.get("chat_query_uplink_body").cloned().unwrap_or(json!({}));
+        log(&format!(
+            "=== 收到 300 cid={cid} ver={ver} ack={:?} ctrl={:?} uplink_keys={:?}",
+            pl.pointer("/ext/accept_completion_ack"),
+            cr.get("controller_platform"),
+            uplink
+                .as_object()
+                .map(|o| o.keys().cloned().collect::<Vec<_>>())
+                .unwrap_or_default()
+        ));
+        if ver != "1" {
+            let resp = json!({
+                "body": {"completion_response": {
+                    "conversation_id": "", "local_msg_id": "", "completion_ready": false,
+                    "sandbox_id": "", "reply_unique_key": "", "question_id": ""
+                }},
+                "command": 301, "command_id": cid, "error_code": 2, "ext": {},
+                "source_app_id": APP, "source_device_id": dev()
+            });
+            reply(&cid, &resp);
+            log("<<< 300 的 version 不是 1，已回 301 error_code=2");
+            return;
+        }
+        let cid2 = cid.clone();
+        std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            let r = run_completion_300(&uplink);
+            let ok = r.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+            let resp = json!({
+                "body": {"completion_response": r.get("response").cloned().unwrap_or(json!({}))},
+                "command": 301, "command_id": cid2, "error_code": if ok { 0 } else { 4 }, "ext": {},
+                "source_app_id": APP, "source_device_id": dev()
+            });
+            reply(&cid2, &resp);
+            log(&format!(
+                "<<< 已回 301 cid={cid2} ok={ok} {}ms 正文={}字 头={:?}",
+                t0.elapsed().as_millis(),
+                r.get("text_chars").and_then(|x| x.as_u64()).unwrap_or(0),
+                r.get("text_head")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .chars()
+                    .take(60)
+                    .collect::<String>()
+            ));
+        });
         return;
     }
 
@@ -1853,6 +1922,92 @@ fn handle_dispatch(frame: &pbbp2::Frame) {
 }
 
 static OUT: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+/// 跑一条别人派过来的 300：把 `chat_query_uplink_body` 原样发给 completion，
+/// 非流式收齐，只把 301 要的几个字段交回控制端。要 QuickJS 算 a_bogus。
+#[cfg(feature = "sign")]
+fn run_completion_300(uplink: &Value) -> Value {
+    let body = uplink.to_string();
+    let conv0 = uplink
+        .pointer("/client_meta/conversation_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let lconv0 = uplink
+        .pointer("/client_meta/local_conversation_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mid0 = uplink
+        .get("messages")
+        .and_then(|x| x.as_array())
+        .and_then(|a| a.last())
+        .and_then(|m| m.get("local_message_id"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let empty = json!({
+        "conversation_id": if conv0.is_empty() { lconv0.clone() } else { conv0.clone() },
+        "local_msg_id": mid0.clone(), "completion_ready": false,
+        "sandbox_id": "", "reply_unique_key": "", "question_id": ""
+    });
+    let tmo = std::env::var("RT_300_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(180);
+    let cookie = match svc::cookie_header() {
+        Ok(c) => c,
+        Err(e) => return json!({"ok": false, "err": format!("cookie: {e}"), "response": empty}),
+    };
+    let url = svc::completion_url(&svc::uuid4());
+    let su = match crate::qs::sign_url(&url, &body, &cookie) {
+        Ok(u) => u,
+        Err(e) => return json!({"ok": false, "err": format!("sign: {e}"), "response": empty}),
+    };
+    let r = svc::send_sse(&su, &body, tmo);
+    if let Some(e) = r.get("err") {
+        log(&format!(
+            "!!! 300 本地跑失败 err={e} code={:?}",
+            r.get("error_code")
+        ));
+    }
+    let ok = r.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+    let conv = r.get("conversation_id").and_then(|x| x.as_str()).unwrap_or("");
+    let conv_out = if !conv.is_empty() {
+        conv.to_string()
+    } else if conv0.is_empty() {
+        lconv0
+    } else {
+        conv0
+    };
+    let mid_srv = r.get("message_id").and_then(|x| x.as_str()).unwrap_or("");
+    let mid_out = if mid_srv.is_empty() {
+        mid0
+    } else {
+        mid_srv.to_string()
+    };
+    let text = r.get("text").and_then(|x| x.as_str()).unwrap_or("");
+    let ready = ok && !conv_out.is_empty();
+    json!({
+        "ok": ok,
+        "response": {
+            "conversation_id": conv_out, "local_msg_id": mid_out,
+            "completion_ready": ready, "sandbox_id": "",
+            "reply_unique_key": "", "question_id": ""
+        },
+        "text_chars": text.chars().count(),
+        "text_head": text.chars().take(200).collect::<String>(),
+        "ms": r.get("total_ms").cloned().unwrap_or(json!(0))
+    })
+}
+
+#[cfg(not(feature = "sign"))]
+fn run_completion_300(_uplink: &Value) -> Value {
+    json!({"ok": false, "err": "本构建不带 QuickJS，跑不了 300", "response": {
+        "conversation_id": "", "local_msg_id": "", "completion_ready": false,
+        "sandbox_id": "", "reply_unique_key": "", "question_id": ""
+    }})
+}
 
 fn reply(cid: &str, resp: &Value) {
     let body = pbbp2::encode(
@@ -2336,6 +2491,11 @@ pub fn find_device(target: &str) -> Option<(String, String, Option<bool>, Option
 /// command 号：200 get_meta、300 completion_request（= 让那台设备自己去跑一次对话）、
 ///            6001 init_agent_env、6002 tool_call、6003 cmd_call。
 pub fn send_command(target: &str, command: i64, body: Value) -> Value {
+    send_command_ex(target, command, body, json!({}))
+}
+
+/// 同上，但能带 payload 顶层 `ext`：300 要靠 `accept_completion_ack="1"` 让对端认这条派活。
+pub fn send_command_ex(target: &str, command: i64, body: Value, ext: Value) -> Value {
     dev_setup_for_cli();
     let (tid, tname, online, _ctrl, tapp) = match find_device(target) {
         Some(x) => x,
@@ -2345,7 +2505,12 @@ pub fn send_command(target: &str, command: i64, body: Value) -> Value {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let cid = format!("rt-{ms}");
+    // RT_DISPATCH_UUID=1 时用 uuid 形态的 command_id（300 对形态可能比对 200 严）
+    let cid = if std::env::var("RT_DISPATCH_UUID").ok().as_deref() == Some("1") {
+        svc::uuid4()
+    } else {
+        format!("rt-{ms}")
+    };
     let payload = json!({
         "command": command,
         "command_id": cid,
@@ -2353,6 +2518,9 @@ pub fn send_command(target: &str, command: i64, body: Value) -> Value {
         "source_app_id": APP,
         "source_uuid": format!("rt-{}", dev()),
         "body": body,
+        "ext": ext,
+        // 官方设备回执也是这套字段（bundle 里的 to()），缺 error_code 服务端会说 invalid command body
+        "error_code": 0,
     });
     let b = json!({
         "target_device_id": tid,
@@ -2366,6 +2534,75 @@ pub fn send_command(target: &str, command: i64, body: Value) -> Value {
         "online": online, "command": command, "command_id": cid,
         "resp": r
     })
+}
+
+/// 会话名 → conversation_id：先精确（忽略空格与大小写），再退一步包含匹配。
+/// 只搜最近 50 条会话；找不到返回 None，由调用方决定报错还是让对端新建。
+pub fn resolve_session_by_name(name: &str) -> Option<(String, String)> {
+    let want: String = name
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase();
+    if want.is_empty() {
+        return None;
+    }
+    let v = svc::sessions(None, 25, 50, false);
+    let arr = v
+        .get("sessions")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut fuzzy: Option<(String, String)> = None;
+    for s in &arr {
+        let t = s.get("title").and_then(|x| x.as_str()).unwrap_or("");
+        let id = s.get("conversation_id").and_then(|x| x.as_str()).unwrap_or("");
+        if id.is_empty() || t.is_empty() {
+            continue;
+        }
+        let tt: String = t
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_lowercase();
+        if tt == want {
+            return Some((id.to_string(), t.to_string()));
+        }
+        if fuzzy.is_none() && tt.contains(&want) {
+            fuzzy = Some((id.to_string(), t.to_string()));
+        }
+    }
+    fuzzy
+}
+
+/// 给某台设备派一条 300（COMPLETION_REQUEST）：那台设备用**它自己的 cookie** 把这句话
+/// 从头跑到完，再回 301。`cid` 给空 → 让对端新建会话。
+pub fn send_completion(target: &str, cid: &str, text: &str) -> Value {
+    let (bs, mid) = svc::body_of(cid, text);
+    let uplink: Value = match serde_json::from_str(&bs) {
+        Ok(v) => v,
+        Err(e) => return json!({"ok": false, "err": format!("body_of 不是合法 JSON: {e}")}),
+    };
+    let ctrl = std::env::var("RT_CTRL_PLATFORM").unwrap_or_else(|_| "pc".to_string());
+    // 两种口径都留开关：对象（默认）或 JSON 字符串（上游若要串）
+    let uplink = if std::env::var("RT_300_STR").ok().as_deref() == Some("1") {
+        json!(uplink.to_string())
+    } else {
+        uplink
+    };
+    let body = json!({"completion_request": {
+        // 服务端校验要数字；接收端 "1"===String(version) 两种都认
+        "version": 1,
+        "controller_platform": ctrl,
+        "chat_query_uplink_body": uplink,
+    }});
+    let mut r = send_command_ex(target, 300, body, json!({"accept_completion_ack": "1"}));
+    if let Some(o) = r.as_object_mut() {
+        o.insert("session_id".into(), json!(cid));
+        o.insert("local_msg_id".into(), json!(mid));
+        o.insert("text_chars".into(), json!(text.chars().count()));
+    }
+    r
 }
 
 /// rt-poc remove-device <名字|device_id>

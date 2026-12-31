@@ -29,6 +29,9 @@ pub fn print_usage(home: &str, sign: bool) {
     if sign {
         out.push_str("\n发消息与控制（要算 a_bogus，内嵌 QuickJS 提供）\n");
         out.push_str("  send [--sessionid <id>] [-t 秒] '<文本>'  发一条消息并打印回复（不给会话 id 会新建，易触发验证）\n");
+        out.push_str("  send --device-name <设备名|id> [--session-name <会话名>] '<文本>'\n");
+        out.push_str("                                  不自己跑：把这条 300 派给那台设备，让它用自己的 cookie 跑完一轮\n");
+        out.push_str("                                  301 回执与正文摘要落在本机 devlink 日志（target 跑完才回）\n");
         out.push_str("  api on|off                      放行/封锁 8399 上的端点（默认 off：除 /health /rss 一律 503；\n");
         out.push_str("                                  监听本身另由 RT_API / RT_LISTEN 控制，默认是开着的）\n");
         out.push_str("  dispatch <设备名|id> <号> [json]    往**别的设备**下发一条 dispatch command（客户端选设备说话就是这一跳）\n");
@@ -58,8 +61,10 @@ pub fn print_usage(home: &str, sign: bool) {
         out.push_str("  curl -s 127.0.0.1:8399/sessions?limit=5              # 同一件事走 HTTP\n");
         out.push_str("  curl -s -X POST 127.0.0.1:8399/send -d '{\"conversation_id\":\"<id>\",\"text\":\"hi\"}'\n");
         out.push_str("  curl -s -X POST 127.0.0.1:8399/sign -d '{\"url\":\"https://www.doubao.com/x\",\"body\":\"{}\"}'\n");
-        out.push_str("  没有 --devicename 这种参数：会话属于账号，跟哪台机器无关；设备只决定\n");
-        out.push_str("  谁来执行服务端下发的工具调用（devlink 那条链）。要列出本账号设备用 `devices`。\n");
+        out.push_str("  rt-poc-sign send --device-name 老登 --session-name 闲聊2 \"帮我看下磁盘\"\n");
+        out.push_str("       ↑ 派给别的设备：本机只当控制端，那台设备用它自己的 cookie 跑完一轮再回 301\n");
+        out.push_str("  rt-poc-sign devices                                  # 看本账号有哪些设备可派\n");
+        out.push_str("  会话属于账号，跟哪台机器无关；--device-name 决定的是\"谁去跑\"，不是\"从哪发\"。\n");
         out.push_str("\n环境变量：RT_HOME(默认~) RT_DEVLINK=0|1 RT_LISTEN=127.0.0.1:8399 RT_API=0|1 RT_TOKEN=.. \n");
         out.push_str("          RT_DOMAINS=<bdms-sdk.js/entry.js 目录> RT_CA_FILE=<自签根证书 pem，冒号分隔>\n");
         out.push_str("          RT_IMGCACHE=</img 缓存目录> RT_INSTALL_CK / RT_INSTALL_ID / RT_INSTALL_SKIP_CLOUD…\n");
@@ -184,6 +189,8 @@ pub fn dispatch(args: &[String], sign: bool) -> Option<i32> {
         let mut text = String::new();
         let mut conv = String::new();
         let mut timeout = 180u64;
+        let mut device = String::new();
+        let mut sname = String::new();
         let mut i = 2;
         while i < a.len() {
             match a[i].as_str() {
@@ -191,6 +198,18 @@ pub fn dispatch(args: &[String], sign: bool) -> Option<i32> {
                     i += 1;
                     if let Some(v) = a.get(i) {
                         conv = v.clone();
+                    }
+                }
+                "--session-name" | "--sessionname" | "--conv-name" => {
+                    i += 1;
+                    if let Some(v) = a.get(i) {
+                        sname = v.clone();
+                    }
+                }
+                "--device-name" | "--devicename" | "-d" => {
+                    i += 1;
+                    if let Some(v) = a.get(i) {
+                        device = v.clone();
                     }
                 }
                 "--timeout" | "-t" => {
@@ -212,6 +231,31 @@ pub fn dispatch(args: &[String], sign: bool) -> Option<i32> {
         if text.trim().is_empty() {
             eprintln!("send: 缺少消息内容。用法 `rt-poc-sign send --sessionid <id> \"文本\"`");
             return Some(2);
+        }
+        if !device.is_empty() {
+            // 派给别的设备：本机只当控制端，不动自己的会话
+            let mut sid = conv.clone();
+            if sid.is_empty() && !sname.is_empty() {
+                match crate::devlink::resolve_session_by_name(&sname) {
+                    Some((id, title)) => {
+                        eprintln!("== 会话名「{sname}」→ {id}（{title}）");
+                        sid = id;
+                    }
+                    None => {
+                        eprintln!("!! 最近 50 条会话里没有名字含「{sname}」的，本次让对端新建会话")
+                    }
+                }
+            }
+            if sid.is_empty() && sname.is_empty() {
+                eprintln!("!! 没给会话，对端会新建一个（易触发验证）。建议配 --session-name");
+            }
+            let r = crate::devlink::send_completion(&device, &sid, &text);
+            let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+            if ok {
+                eprintln!("== 已投递给目标设备；301 回执/正文会出现在本机 devlink 日志");
+            }
+            return Some(if ok { 0 } else { 1 });
         }
         let (b, _mid) = crate::svc::body_of(&conv, &text);
         let url = crate::svc::completion_url(&crate::svc::uuid4());
