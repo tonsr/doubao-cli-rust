@@ -79,116 +79,54 @@ fn main() {
         return;
     }
 
-    // rt-poc sessions [limit]   列出会话（取 conversation_id 用）
-    // rt-poc send <text> [conversation_id]   往会话发一条消息（需 sign 特性）
-    #[cfg(feature = "sign")]
-    {
-        if args.len() > 1 && args[1] == "sessions" {
-            let limit = args.get(2).and_then(|v| v.parse::<usize>().ok()).unwrap_or(10);
-            let r = rtpoc::svc::sessions(None, 25, limit, false);
-            println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
-            return;
-        }
-        if args.len() > 2 && args[1] == "history" {
-            let conv = args[2].clone();
-            let limit = args.get(3).and_then(|v| v.parse::<usize>().ok()).unwrap_or(20);
-            let r = rtpoc::svc::history(&conv, args.get(4).map(|v| v.as_str()).unwrap_or("-1"), args.get(5).and_then(|v| v.parse::<i64>().ok()).unwrap_or(1), limit, 25, args.get(6).map(|v| v == "raw").unwrap_or(false));
-            println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
-            return;
-        }
-        if args.len() > 2 && args[1] == "send" {
-            let text = args[2].clone();
-            let conv = args.get(3).cloned().unwrap_or_default();
-            let (b, _mid) = rtpoc::svc::body_of(&conv, &text);
-            let url = rtpoc::svc::completion_url(&rtpoc::svc::uuid4());
-            let cookie = match rtpoc::svc::cookie_header() {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("cookie: {e}");
-                    std::process::exit(1);
-                }
-            };
-            let su = match rtpoc::qs::sign_url(&url, &b, &cookie) {
-                Ok(u) => u,
-                Err(e) => {
-                    eprintln!("sign: {e}");
-                    std::process::exit(1);
-                }
-            };
-            let r = rtpoc::svc::send_sse(&su, &b, 180);
-            println!("{}", serde_json::to_string(&r).unwrap_or_default());
-            return;
-        }
+    // rt-poc sessions [limit]   列出会话（取 conversation_id 用）—— 纯 cookie，不需要签名
+    if args.len() > 1 && args[1] == "sessions" {
+        let limit = args.get(2).and_then(|v| v.parse::<usize>().ok()).unwrap_or(10);
+        let r = rtpoc::svc::sessions(None, 25, limit, false);
+        println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+        return;
     }
 
-    // rt-poc sessions [limit]   列出会话（取 conversation_id 用）
-    // rt-poc send <text> [conversation_id]   往会话发一条消息（需 sign 特性）
-    #[cfg(feature = "sign")]
-    {
-        if args.len() > 1 && args[1] == "sessions" {
-            let limit = args.get(2).and_then(|v| v.parse::<usize>().ok()).unwrap_or(10);
-            let r = rtpoc::svc::sessions(None, 25, limit, false);
-            println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
-            return;
-        }
-        if args.len() > 2 && args[1] == "send" {
-            let text = args[2].clone();
-            let conv = args.get(3).cloned().unwrap_or_default();
-            let (b, _mid) = rtpoc::svc::body_of(&conv, &text);
-            let url = rtpoc::svc::completion_url(&rtpoc::svc::uuid4());
-            let cookie = match rtpoc::svc::cookie_header() {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("cookie: {e}");
-                    std::process::exit(1);
-                }
-            };
-            let su = match rtpoc::qs::sign_url(&url, &b, &cookie) {
-                Ok(u) => u,
-                Err(e) => {
-                    eprintln!("sign: {e}");
-                    std::process::exit(1);
-                }
-            };
-            let r = rtpoc::svc::send_sse(&su, &b, 180);
-            println!("{}", serde_json::to_string(&r).unwrap_or_default());
-            return;
-        }
+    // rt-poc history <conv> [anchor] [方向] [条数] [raw]   拉会话历史 —— 纯 cookie，不需要签名
+    if args.len() > 2 && args[1] == "history" {
+        let conv = args[2].clone();
+        let limit = args.get(3).and_then(|v| v.parse::<usize>().ok()).unwrap_or(20);
+        let r = rtpoc::svc::history(
+            &conv,
+            args.get(4).map(|v| v.as_str()).unwrap_or("-1"),
+            args.get(5).and_then(|v| v.parse::<i64>().ok()).unwrap_or(1),
+            limit,
+            25,
+            args.get(6).map(|v| v == "raw").unwrap_or(false),
+        );
+        println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+        return;
     }
 
-    // rt-poc sessions [limit]   列出会话（取 conversation_id 用）
-    // rt-poc send <text> [conversation_id]   往会话发一条消息（需 sign 特性）
+    // rt-poc send <text> <conversation_id>   往会话发一条消息（需 sign 特性：要算 a_bogus）
     #[cfg(feature = "sign")]
-    {
-        if args.len() > 1 && args[1] == "sessions" {
-            let limit = args.get(2).and_then(|v| v.parse::<usize>().ok()).unwrap_or(10);
-            let r = rtpoc::svc::sessions(None, 25, limit, false);
-            println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
-            return;
-        }
-        if args.len() > 2 && args[1] == "send" {
-            let text = args[2].clone();
-            let conv = args.get(3).cloned().unwrap_or_default();
-            let (b, _mid) = rtpoc::svc::body_of(&conv, &text);
-            let url = rtpoc::svc::completion_url(&rtpoc::svc::uuid4());
-            let cookie = match rtpoc::svc::cookie_header() {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("cookie: {e}");
-                    std::process::exit(1);
-                }
-            };
-            let su = match rtpoc::qs::sign_url(&url, &b, &cookie) {
-                Ok(u) => u,
-                Err(e) => {
-                    eprintln!("sign: {e}");
-                    std::process::exit(1);
-                }
-            };
-            let r = rtpoc::svc::send_sse(&su, &b, 180);
-            println!("{}", serde_json::to_string(&r).unwrap_or_default());
-            return;
-        }
+    if args.len() > 2 && args[1] == "send" {
+        let text = args[2].clone();
+        let conv = args.get(3).cloned().unwrap_or_default();
+        let (b, _mid) = rtpoc::svc::body_of(&conv, &text);
+        let url = rtpoc::svc::completion_url(&rtpoc::svc::uuid4());
+        let cookie = match rtpoc::svc::cookie_header() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("cookie: {e}");
+                std::process::exit(1);
+            }
+        };
+        let su = match rtpoc::qs::sign_url(&url, &b, &cookie) {
+            Ok(u) => u,
+            Err(e) => {
+                eprintln!("sign: {e}");
+                std::process::exit(1);
+            }
+        };
+        let r = rtpoc::svc::send_sse(&su, &b, 180);
+        println!("{}", serde_json::to_string(&r).unwrap_or_default());
+        return;
     }
 
     // rt-poc send-result <tcid> <sandbox_id|-> <text...>  补发/排障
@@ -224,7 +162,8 @@ fn main() {
          remove-device <名字|device_id>  撤销设备控制权\n\
          run '<cmd>' [秒]                本地跑一条命令（排障，默认 180s）\n\
          send-result <tcid> <sandbox_id|-> <text...>   补发工具结果\n\n\
-         签名服务（可选构建 rt-poc-sign，仅 Unix）：sessions / history / send / api / exec / status"
+         签名服务（可选构建 rt-poc-sign，需内嵌 QuickJS）：send / api / exec / status\n\n\
+         会话类（本体即可，纯 cookie，Windows 也有）：sessions / history"
     );
     std::process::exit(2);
 }

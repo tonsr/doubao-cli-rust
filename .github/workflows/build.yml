@@ -27,6 +27,7 @@ jobs:
           - { name: linux-x86_64-musl, os: ubuntu-22.04, target: x86_64-unknown-linux-musl }
           - { name: linux-armv7,       os: ubuntu-22.04, target: armv7-unknown-linux-gnueabihf, cross: gcc-arm-linux-gnueabihf }
           - { name: windows-x86_64,    os: windows-2022, target: x86_64-pc-windows-msvc }
+          - { name: windows-x86_64-gnu, os: ubuntu-22.04, target: x86_64-pc-windows-gnu, cross: gcc-mingw-w64-x86-64 }
 
     steps:
       - uses: actions/checkout@v4
@@ -56,7 +57,17 @@ jobs:
             armv7-unknown-linux-gnueabihf)
               echo "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc" >> $GITHUB_ENV
               echo "CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc" >> $GITHUB_ENV ;;
+            x86_64-pc-windows-gnu)
+              echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc" >> $GITHUB_ENV ;;
           esac
+
+      # 签名 SDK（assets/bdms-sdk.js + entry.js）不入库，由 repo secret 注入：
+      #   ASSETS_TGZ_B64 = tar czf - assets | base64 -w0
+      - name: 还原签名 SDK（secret 注入）
+        if: matrix.name == 'windows-x86_64-gnu' && secrets.ASSETS_TGZ_B64 != ''
+        env:
+          ASSETS_TGZ_B64: ${{ secrets.ASSETS_TGZ_B64 }}
+        run: echo "$ASSETS_TGZ_B64" | base64 -d | tar xz -C .
 
       - name: 构建（默认不含内嵌 QuickJS）
         run: cargo build --release --bin rt-poc --target ${{ matrix.target }}
@@ -66,6 +77,18 @@ jobs:
       - name: 构建签名服务（x86_64 Linux）
         if: matrix.name == 'linux-x86_64'
         run: cargo build --release --bin rt-poc-sign --features sign --target ${{ matrix.target }}
+
+      # Windows 的 sign 版：QuickJS 用 mingw gcc 交叉编成 PE 静态库，
+      # 由 build.rs 在 sign 特性下自动跑 qjs-build.sh（CC/AR 从环境变量取）。
+      - name: 构建签名服务（Windows x86_64，gnu 工具链）
+        if: matrix.name == 'windows-x86_64-gnu' && secrets.ASSETS_TGZ_B64 != ''
+        env:
+          CC: x86_64-w64-mingw32-gcc
+          AR: x86_64-w64-mingw32-ar
+        run: |
+          rm -f qjs-prebuilt/libqjs.a
+          cargo build --release --bin rt-poc-sign --features sign --target ${{ matrix.target }}
+          file target/${{ matrix.target }}/release/rt-poc-sign.exe || true
 
       - name: 打包产物
         shell: bash

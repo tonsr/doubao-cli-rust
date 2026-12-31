@@ -70,6 +70,9 @@ fn main() {
 
     if std::env::var("CARGO_FEATURE_SIGN").is_ok() {
         build_qjs();
-        println!("cargo:rustc-link-lib=m");
+        // Windows 上数学函数在 msvcrt/ucrt 里，没有独立的 libm
+        if !std::env::var("CARGO_CFG_WINDOWS").is_ok() {
+            println!("cargo:rustc-link-lib=m");
+        }
     }
 }
