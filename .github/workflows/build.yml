@@ -91,7 +91,8 @@ jobs:
           if not exist dist mkdir dist
           cargo build --release --bin rt-poc-sign --features sign --target ${{ matrix.target }} > build-win.log 2>&1
           type build-win.log
-          if exist target\${{ matrix.target }}\release\rt-poc-sign.exe (copy /Y target\${{ matrix.target }}\release\rt-poc-sign.exe dist\rt-poc-sign-${{ matrix.name }}.exe) else (copy /Y build-win.log dist\build-msvc-errors.log)
+          copy /Y build-win.log dist\rt-poc-msvc-build.log
+          if exist target\${{ matrix.target }}\release\rt-poc-sign.exe (copy /Y target\${{ matrix.target }}\release\rt-poc-sign.exe dist\rt-poc-sign-${{ matrix.name }}.exe)
 
       # mingw 交叉编的 exe 在本机 Windows 上启动即 0xC0000005，且常被 Defender 判毒，先留着但不作为发布主路径
       - name: 构建签名服务（Windows x86_64，gnu 交叉，实验）
