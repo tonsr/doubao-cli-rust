@@ -222,7 +222,7 @@ curl -L -o rt-poc-sign \
 chmod +x rt-poc-sign
 ```
 
-> 这些预编译产物**不含真实签名 JS**（第三方产物不入库），只能做设备保活 + 本机工具；要 `POST /send` 发消息，得自己把 `bdms-sdk.js`、`entry.js` 放进 `assets/` 重编，否则 `/sign` 会报 `__signReq missing`。
+> 预编译产物**已内嵌真实签名 JS**（构建机上存在、按合规要求不入库），下载即能 `POST /sign`、`POST /send`。从源码自己编时要先把 `bdms-sdk.js`、`entry.js` 放进 `assets/`，否则 build.rs 会写占位文件，`/sign` 报 `__signReq missing`。
 
 ## 平台支持
 
