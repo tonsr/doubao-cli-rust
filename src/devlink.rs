@@ -704,9 +704,20 @@ fn file_batch_upload(input: &Value) -> (i32, String, String) {
     if ok.is_empty() {
         return (1, String::new(), errs.join("; "));
     }
+    let mut lines: Vec<String> = Vec::new();
+    for v in &ok {
+        let p = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
+        let link = v.get("uri").and_then(|x| x.as_str()).unwrap_or("");
+        lines.push(format!("- {p} -> {link}"));
+    }
     (
         0,
-        format!("已上传 {} 个文件\n__RT_IMGS__{}", ok.len(), json!(ok)),
+        format!(
+            "已上传 {} 个文件，直链可直接粘贴引用或下载：\n{}\n__RT_IMGS__{}",
+            ok.len(),
+            lines.join("\n"),
+            json!(ok)
+        ),
         errs.join("; "),
     )
 }
@@ -776,12 +787,22 @@ fn read_tool(input: &Value) -> (i32, String, String) {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "heic"
     ) {
         return match upload_and_link(&fp) {
-            Ok(v) => (
-                0,
-                format!("[图片] {} {}B 已上传
-__RT_IMG__{}", fp.display(), size, v),
-                String::new(),
-            ),
+            Ok(v) => {
+                let link = v.get("uri").and_then(|x| x.as_str()).unwrap_or("");
+                let tos = v.get("tos_uri").and_then(|x| x.as_str()).unwrap_or("");
+                (
+                    0,
+                    format!(
+                        "[图片] {} {}B 已上传\n直链（可直接粘贴引用或下载）：{}\nImageX uri：{}\n__RT_IMG__{}",
+                        fp.display(),
+                        size,
+                        link,
+                        tos,
+                        v
+                    ),
+                    String::new(),
+                )
+            }
             Err(e) => (
                 0,
                 format!(
