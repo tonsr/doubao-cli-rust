@@ -40,12 +40,17 @@ RT_HOME=/opt/rt-poc ./rt-poc --install
    云电脑失败或超时会自动回落成"直接拿这份 cookie 当 ck"（实测 ck 与 device_id / pc_uuid 不绑定）。
    想跳过云电脑这一步：`RT_INSTALL_SKIP_CLOUD=1`。
 
-4. **什么都没有**：先扫码，再装。
+4. **什么都没有**（裸机器，最常见）：直接 `./rt-poc --install` 就行，它会把登录二维码**打成终端字符画**，
+   用手机豆包/抖音扫控制台里的码，扫完自动接着装，全程不需要离开终端、也不需要看图。
+
    ```sh
-   ./rt-poc --login        # 出二维码，手机豆包扫
    ./rt-poc --install
    ```
-   二维码有效期 2~3 分钟，过期就重跑 `--login`；`error_code 2156 服务繁忙` 是并发出码撞了，等几秒再来。
+   - 码是 29~41 模块的等宽字符画（`▀ ▄ █` 半块渲染），**请用等宽字体、不要缩放/换行**；深色终端里
+     黑块显示为空白、亮块显示为实心，也能扫；实在扫不动就复制下面打印的 `扫码链接` 或 `devlink/qr.png`。
+   - 有效期 2~3 分钟，过期就重跑 `--install`（会重新出码）；`error_code 2156 服务繁忙` 是并发出码撞了，等几秒再来。
+   - 想只出码不装：`./rt-poc --login`；想看已落盘的码：`./rt-poc qr [png路径]`。
+   - 明确不希望安装器自己出码（比如批量部署、CI）：`RT_INSTALL_NO_LOGIN=1`，它会退回提示三种手工入口。
 
 ## 环境变量
 
@@ -61,6 +66,7 @@ RT_HOME=/opt/rt-poc ./rt-poc --install
 | `RT_INSTALL_NOSTART=1` | 只落盘，不拉守护 |
 | `RT_INSTALL_RESTART=1` | 同目录已有实例时先杀掉再拉新的 |
 | `RT_INSTALL_WAIT` | 自检等待秒数，默认 25 |
+| `RT_INSTALL_NO_LOGIN=1` | 没有 ck/cookie 时不要自己出二维码（批量部署用） |
 | `RT_LISTEN` | HTTP API 监听地址，默认 `127.0.0.1:8399`；同机多份用不同端口错开 |
 | `--force` | 已有 dev.txt 也重新生成身份 |
 
