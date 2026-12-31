@@ -135,6 +135,49 @@ rt-poc --remove-device <名字|device_id>  # 同上，长参数写法
 - 不能移除自己（服务端回 `710010202 current computer cannot be removed`），所以发起方必须是另一台设备；
 - 带 `pc_uuid` 时它必须与目标设备自己的 `pc_uuid` 一致，否则 `710010202`，本工具不传这个字段。
 
+## 指定设备：`dispatch`（走官方"选设备说话"那一跳）
+
+官方客户端在会话里选一台设备再发消息，走的是 `POST /alice/dispatch/send_command`，
+不是换个 query 参数。rt-poc 现在能直接打这一跳：
+
+```
+rt-poc-sign dispatch <设备名|device_id> <command号> [payload-json]
+```
+
+设备名从 `rt-poc-sign devices` 取（本机 `rt-poc-41`、电视 `ATV`、Windows `rt-poc-256145`）。
+
+command 号（官方枚举原样）：
+
+| 号 | 名字 | 说明 |
+|---|---|---|
+| 100/101 | `DEVICE_ENABLE_CONTROL_REQUEST/RESPONSE` | 开控制权 |
+| 200/201 | `GET_META_REQUEST/RESPONSE` | 探活 + 取对端 sandbox/skills，rt-poc 已实现接收 |
+| 300/301 | `COMPLETION_REQUEST/RESPONSE` | **选设备发消息**：body 带整条 `chat_query_uplink_body`，对端自己跑一次对话 |
+| 400 | `DEVICE_STATUS_CHANGE` | 上线/下线/控制权变化通知 |
+| 6001/6002/6003 | `init_agent_env` / `tool_call` / `cmd_call` | agent 工具通道，rt-poc 已实现接收 |
+
+实测（`.41`）：
+
+```
+rt-poc-sign dispatch rt-poc-41 200 '{}'        # 打自己 -> 本机日志立刻出现 === CMD command=200 cid=rt-...
+rt-poc-sign dispatch ATV      200 '{}'         # 电视 -> code=0
+rt-poc-sign dispatch rt-poc-256145 200 '{}'    # Win-rt -> code=0
+```
+
+`ok:true` + `resp.code=0` = 云端已投递给目标设备；`resp.data.error_code` 是对端回执错误码。
+
+### 300（选设备发消息）还没做完
+
+300 是双向的，缺一块就用不了：
+
+- 发送侧：`send --devicename <名字>` 要把 `{completion_request:{version:"1", chat_query_uplink_body:{...}}}`
+  用 `send_command` 下发，对端用自己的 cookie 跑完回 `301`。
+- 接收侧：rt-poc 目前只处理 200/6001-6005，**收到 300 会当未知命令静默丢弃** ——
+  所以在网页端把设备选成 rt-poc 机器再发消息，它不会动。要补：收 300 → 本地拿
+  `chat_query_uplink_body` 跑 `/chat/completion` → 回 `301`（带 `conversation_id / local_msg_id /
+  completion_ready / sandbox_id / reply_unique_key`）。
+- `version` 必须是字符串 `"1"`，否则对端回 `INCOMPATIBLE_COMPLETION_VERSION=2`。
+
 ## HTTP API（默认 `127.0.0.1:8399`）
 
 只绑回环，不进局域网。这套端点的定位不是"调试口"，而是**同机客户端后端**：TV 端只做界面，
