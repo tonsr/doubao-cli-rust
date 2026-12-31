@@ -54,12 +54,31 @@ pub fn cookie_header() -> Result<String, String> {
     Ok(out.join("; "))
 }
 
+/// 运行时覆盖：<RT_HOME>/devlink/fp.txt 存 s_v_web_id（fp 必须与它一致，否则服务端 verify）；
+/// <RT_HOME>/devlink/web_id.txt 可覆盖 tea_uuid / web_id。都没有就用编译期默认值。
+fn rt_fp() -> String {
+    std::fs::read_to_string(crate::platform::devlink_file("fp.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() > 8)
+        .unwrap_or_else(|| FP.to_string())
+}
+
+fn rt_web_id() -> String {
+    std::fs::read_to_string(crate::platform::devlink_file("web_id.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| TEA_UUID.to_string())
+}
+
 pub fn completion_url(tab: &str) -> String {
+    let (fp, wid) = (rt_fp(), rt_web_id());
     let qs = format!(
         "aid=497858&device_id=&device_platform=web&doubao_device_platform=web&doubao_pc_version=3.48.5\
-&fp={FP}&language=zh&os=android&pc_version=3.48.5&pkg_type=release_version&real_aid=497858\
-&region=CN&samantha_web=1&sys_region=CN&tea_uuid={TEA_UUID}&tz_name=Asia%2FShanghai\
-&use-olympus-account=1&version_code=20800&web_id={TEA_UUID}&web_platform=browser&web_tab_id={tab}"
+&fp={fp}&language=zh&os=android&pc_version=3.48.5&pkg_type=release_version&real_aid=497858\
+&region=CN&samantha_web=1&sys_region=CN&tea_uuid={wid}&tz_name=Asia%2FShanghai\
+&use-olympus-account=1&version_code=20800&web_id={wid}&web_platform=browser&web_tab_id={tab}"
     );
     format!("https://www.doubao.com/chat/completion?{qs}")
 }
