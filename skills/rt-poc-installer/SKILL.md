@@ -25,7 +25,7 @@ RT_HOME=/opt/rt-poc ./rt-poc --install
 
 **不需要**官方 CLI、**不需要** `device_register`/`x-argus`、**不需要** podman/容器、**不需要**云电脑代注册。旧方案（把注册外包给云电脑、让另一台机器跑官方 CLI 产 device_id、往提示词里塞登录 cookie）已废弃：官方 CLI 的登录态是加密的 `doubao-cli-pc-login` + 本机 keyring，塞 web cookie 变不出登录态；云电脑侧 AhaNet 请求还会被出口层掐掉（`sdk_error=-202`）。
 
-## ck 从哪来（三种给法）
+## ck 从哪来（四种给法）
 
 1. **本机已有 rt-poc**：直接复用它的 `<安装目录>/devlink/ck.txt`，零成本。
 2. **手头有 cookies.json / 原始 cookie 串**：
@@ -34,7 +34,13 @@ RT_HOME=/opt/rt-poc ./rt-poc --install
    # 或
    RT_INSTALL_CK='sessionid=...; sid_tt=...; ...' ./rt-poc --install
    ```
-3. **什么都没有**：先扫码，再装。
+3. **本机只有 web cookie、没有 ck**（第三方用户最常见的起点）：`--install` 默认把这活交给云电脑——
+   新建一个会话，请对端在云电脑上装官方 `doubao-cli`、把这份 cookie 注入成登录态、把 `pc_uuid` 改成
+   目标机这台的、跑一次拿服务端下发的 `ck`，用 `RT_CK=<cookie串>` 回传，本机落盘后继续自举。
+   云电脑失败或超时会自动回落成"直接拿这份 cookie 当 ck"（实测 ck 与 device_id / pc_uuid 不绑定）。
+   想跳过云电脑这一步：`RT_INSTALL_SKIP_CLOUD=1`。
+
+4. **什么都没有**：先扫码，再装。
    ```sh
    ./rt-poc --login        # 出二维码，手机豆包扫
    ./rt-poc --install
@@ -49,6 +55,9 @@ RT_HOME=/opt/rt-poc ./rt-poc --install
 | `RT_INSTALL_CK` | 直接给 cookie 串，写进 `devlink/ck.txt` |
 | `RT_INSTALL_ID` | 指定 16 位 device_id（不给就随机） |
 | `RT_INSTALL_NAME` | 设备显示名（不给就 `rt-poc-<id 后 6 位>`） |
+| `RT_INSTALL_COOKIE` | 直接把用户登录 cookie 串交给安装器：本机留一份（`doubao-svc/cookie_raw.txt`），同时发给云电脑注入官方 CLI |
+| `RT_INSTALL_SKIP_CLOUD=1` | 不走云电脑产 ck，直接拿本机 cookie 当 ck |
+| `RT_INSTALL_TIMEOUT` | 云电脑产 ck 的等待秒数，默认 600 |
 | `RT_INSTALL_NOSTART=1` | 只落盘，不拉守护 |
 | `RT_INSTALL_RESTART=1` | 同目录已有实例时先杀掉再拉新的 |
 | `RT_INSTALL_WAIT` | 自检等待秒数，默认 25 |
@@ -78,6 +87,15 @@ chmod +x bin/*
 3. **有现成 ck 就别扫码**，先跑 `--install`；它自带上线自检，成不成一条命令就看到。
 4. 失败按返回码定位：`2` 没 ck、`8` ck 过期（`710012001`）、`9` WS 握手 417、`10` 25 秒没回结果（看 `devlink/devlink.log`）。
 5. 成功后用 `rt-poc devices` 核对 `online=Y`。
+
+## 优雅停机（自升级不卡死）
+
+进程收到 `SIGTERM / SIGINT / SIGHUP` 时，若有正在执行、还没回传结果的工具调用，会先给模型回一条：
+
+> rt-poc 正在停机（signal 15，通常是升级/重启），这条命令的结果没拿到。请 10 秒后重新下发同一条命令。
+
+再退出。所以"自己升级自己"时不用怕模型死等一条永远不回来的 `tool_call`：直接换二进制重启，模型收到
+中断提示会自己重发。`rt-poc status` 里的 `in_flight` 就是当前在飞条数。
 
 ## 硬约束（都是踩过的坑）
 
