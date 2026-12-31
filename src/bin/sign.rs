@@ -2113,7 +2113,7 @@ fn login_run() -> i32 {
         "{LOGIN_BASE}/get_qrcode/?aid=497858&next={LOGIN_NEXT}&service={LOGIN_SERVICE}\
 &fp={fp}&s_v_web_id={fp}&language=zh&account_sdk_source=web"
     );
-    let (_h, body) = match http_get_full(&url, None, 20) {
+    let (_qh, body) = match http_get_full(&url, None, 20) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("[login] 取二维码失败：{e}");
@@ -2161,11 +2161,14 @@ fn login_run() -> i32 {
     let exp = d.get("expire_time").and_then(|x| x.as_u64()).unwrap_or(300);
     let mut last = String::new();
     let mut redirect = String::new();
+    let mut busy = 0u32;
     for _ in 0..(exp.min(600) / 2 + 1) {
         let u = format!(
             "{LOGIN_BASE}/check_qrconnect/?aid=497858&token={token}&next={LOGIN_NEXT}\
 &service={LOGIN_SERVICE}&fp={fp}&s_v_web_id={fp}&language=zh&account_sdk_source=web"
         );
+        // 注意：passport 这两个接口必须不带 Cookie —— 带上服务端下发的
+        // passport_csrf_token 会被判 2035 非法请求（实测同一 token 下无 cookie 正常）。
         if let Ok((_h, b)) = http_get_full(&u, None, 12) {
             let short: String = b.chars().take(400).collect();
             if std::env::var("RT_LOGIN_DEBUG").is_ok() {
@@ -2184,6 +2187,24 @@ fn login_run() -> i32 {
                         .find_map(|k| dd.get(*k).and_then(|x| x.as_str()))
                         .unwrap_or("")
                         .to_string();
+                    let ec = dd.get("error_code").and_then(|x| x.as_i64()).unwrap_or(0);
+                    if ec == 2156 {
+                        busy += 1;
+                        let desc = dd
+                            .get("description")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("服务繁忙");
+                        println!("[login] 服务端限流 2156（{desc}）第 {busy} 次，退避 8s 再试");
+                        if busy >= 3 {
+                            eprintln!("[login] 连续 2156：这个 IP 被 passport 限流了，本次二维码作废。");
+                            eprintln!("[login] 隔 5~10 分钟再扫，或改走不扫码的路：");
+                            eprintln!("[login]   RT_INSTALL_CK='sessionid=...; ...' ./rt-poc --install");
+                            eprintln!("[login]   RT_COOKIE_FILE=/path/cookies.json ./rt-poc --install");
+                            return 6;
+                        }
+                        std::thread::sleep(Duration::from_secs(8));
+                        continue;
+                    }
                     if st != last {
                         println!("[login] 状态 -> {st}");
                         if st.is_empty() {
@@ -2216,7 +2237,7 @@ fn login_run() -> i32 {
                 }
             }
         }
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_secs(3));
     }
     if redirect.is_empty() {
         eprintln!("[login] 没有拿到 redirect_url：可能超时或没扫完；重跑 --login 再来");
