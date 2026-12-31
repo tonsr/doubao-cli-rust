@@ -201,8 +201,8 @@ rt-poc-sign status       # device_id / api / exec / pid / listen / dir
 
 | 二进制 | 包含 | 用途 |
 |---|---|---|
-| `rt-poc-sign` | devlink + HTTP API + QuickJS 签名 | **推荐，二合一**；`--features sign` 构建，需 C 工具链 |
-| `rt-poc` | 只有 devlink | 精简版，给编不出 QuickJS 的平台（Windows 等） |
+| `rt-poc` | devlink 执行器 + `--install` / `--login` / `qr` | **主程序，全平台**（Windows / musl 也只有它，安装和扫码都能用） |
+| `rt-poc-sign` | 上面全部 + 本地 HTTP API + QuickJS 签名 + `sessions`/`history`/`send` | 可选增强，仅 Unix 能编（需 C 工具链） |
 
 签名用的豆包前端 JS 不入库（第三方产物），构建时 `build.rs` 会写占位文件；要用真签名就把文件放到 `assets/` 再编。
 单纯做设备保活用 `rt-poc` 就够，`rt-poc-sign` 加 `RT_API=0` 起也是同样的行为。
@@ -230,7 +230,7 @@ tar xzf "rt-poc-$TAG.tar.gz" && cd "rt-poc-$TAG"
 RT_HOME=/opt/rt-poc ./bin/rt-poc-sign --install   # 没 ck 时终端直接打印登录二维码
 ```
 
-> `--install` / `--login` / `qr` **只在二合一那份里有**：文件名带 `sign` 的，以及 `rt-poc-linux-aarch64`、`rt-poc-android-armv7`（这两份内容就是二合一，只是命名沿用了安装器约定）。纯执行器跑这三个会明确报"该子命令属于签名服务程序"。
+> `--install` / `--login` / `qr` 在 **`rt-poc*` 每一份里都有**（本体自带，不需要 QuickJS）。`rt-poc-sign*` 只是多了 HTTP API 与会话接口。
 
 > 预编译产物**已内嵌真实签名 JS**（构建机上存在、按合规要求不入库），下载即能 `POST /sign`、`POST /send`。从源码自己编时要先把 `bdms-sdk.js`、`entry.js` 放进 `assets/`，否则 build.rs 会写占位文件，`/sign` 报 `__signReq missing`。
 
