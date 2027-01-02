@@ -1455,7 +1455,55 @@ Cache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
             return;
         }
         let text = req.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-        let imgs: Vec<Value> = req.get("images").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+        let mut imgs: Vec<Value> = req.get("images").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+        // 截屏降级标记：拿不到 screencap（非 Android）或上传失败时丢弃 screenshot 参数，按纯文本照发
+        let mut shot_skip: Option<String> = None;
+        // 一步到位：screenshot=true 时本机截屏 → 上传 → 自动拼进 10052 图片块，
+        // 调用方不落地文件、不需要自己下载回来读（图由服务端模型解析）
+        if req.get("screenshot").and_then(|x| x.as_bool()).unwrap_or(false) && imgs.is_empty() {
+            let shot = crate::platform::home().join(format!("rt_shot_{}.jpg", svc::uuid4()));
+            let sp = shot.to_string_lossy().to_string();
+            let sc = std::process::Command::new("screencap").args(["-j", &sp]).status();
+            if !matches!(sc, Ok(s) if s.success()) {
+                // 非 Android（没有 screencap）或截屏失败：丢弃这个参数，按纯文本继续发，不报 500
+                let _ = std::fs::remove_file(&shot);
+                shot_skip = Some("screencap 不可用，screenshot 参数已忽略".to_string());
+                eprintln!("[rt-poc] /send: screencap 不可用，忽略 screenshot 参数，按纯文本发送");
+            } else {
+            let listen = std::env::var("RT_LISTEN").unwrap_or_else(|_| "127.0.0.1:8399".to_string())
+                .replace("0.0.0.0", "127.0.0.1").replace("[::]", "127.0.0.1");
+            let uurl = format!("http://{}/upload", listen);
+            let hdrs = vec![("Content-Type".to_string(), "application/json".to_string())];
+            let ub = json!({"path": sp}).to_string();
+            let up = imgup::curl(&uurl, "POST", &hdrs, Some(ub.as_bytes()), 120);
+            let _ = std::fs::remove_file(&shot);
+            match up {
+                Ok((_uc, ut)) => {
+                    let uv: Value = serde_json::from_str(&ut).unwrap_or(json!({}));
+                    if uv.get("ok").and_then(|x| x.as_bool()).unwrap_or(false)
+                        && uv.get("uri").and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
+                    {
+                        imgs.push(json!({
+                            "uri": uv.get("uri").cloned().unwrap_or(json!("")),
+                            "identifier": uv.get("identifier").cloned().unwrap_or(json!("")),
+                            "name": uv.get("name").cloned().unwrap_or(json!("shot.jpg")),
+                            "width": uv.get("width").cloned().unwrap_or(json!(0)),
+                            "height": uv.get("height").cloned().unwrap_or(json!(0)),
+                            "format": uv.get("format").cloned().unwrap_or(json!("jpeg")),
+                        }));
+                    } else {
+                        shot_skip = Some("截屏上传失败，screenshot 参数已忽略".to_string());
+                        eprintln!("[rt-poc] /send: 截屏上传失败，按纯文本发送：{}",
+                            ut.chars().take(300).collect::<String>());
+                    }
+                }
+                Err(e) => {
+                    shot_skip = Some("截屏上传失败，screenshot 参数已忽略".to_string());
+                    eprintln!("[rt-poc] /send: 截屏上传失败 {e}，按纯文本发送");
+                }
+            }
+            }
+        }
         if text.is_empty() && imgs.is_empty() {
             respond(&mut stream, "400 Bad Request", &json!({"ok": false, "err": "missing text/images"}));
             return;
@@ -1546,7 +1594,22 @@ Cache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
 
         let conv = req.get("conversation_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
         let tmo = req.get("timeout").and_then(|x| x.as_u64()).unwrap_or(150);
-        let (b, _mid) = svc::body_of_imgs(&conv, &text, &imgs);
+        // 选设备（不派活，只改 body 的 selected_device_id）：让这条消息落到那台设备执行，
+        // 和客户端"切设备"同一条路；不给就是默认（落云端沙箱）
+        let sel_dev = ["selected_device_id", "selected_device", "select_device_id", "selectdeviceid"]
+            .iter()
+            .find_map(|k| req.get(*k).and_then(|x| x.as_str()).map(|s| s.trim().to_string()))
+            .unwrap_or_default();
+        let sel_app = req
+            .get("selected_app_id")
+            .map(|x| {
+                x.as_str()
+                    .map(|s| s.trim().to_string())
+                    .or_else(|| x.as_i64().map(|n| n.to_string()))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let (b, _mid) = svc::body_of_imgs_ex(&conv, &text, &imgs, &sel_dev, &sel_app);
         let url = svc::completion_url(&svc::uuid4());
         let cookie = match svc::cookie_header() {
             Ok(c) => c,
@@ -1598,6 +1661,9 @@ Cache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
         if let Some(o) = res.as_object_mut() {
             o.insert("sign_ms".into(), json!(sign_ms));
             o.insert("total_ms".into(), json!(t0.elapsed().as_millis() as u64));
+            if let Some(m) = shot_skip {
+                o.insert("screenshot_skipped".into(), json!(m));
+            }
         }
         respond(&mut stream, "200 OK", &res);
         return;

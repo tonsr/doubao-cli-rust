@@ -6,6 +6,16 @@
  * - 所有二进制走 base64，脚本里不用碰裸内存
  */
 #include <stdio.h>
+
+/* Android bionic 的 stderr 在 API<23 不是符号，只有 __sF 数组（stdio.h 里按 API 版本
+ * 声明成 extern FILE* / __INTRODUCED_IN(23)）。交叉编到 armv7-linux-androideabi 时
+ * 会留一个未定义的 stderr 引用，链接阶段直接失败。这里退化成 __sF[2]，
+ * bionic 到 Android 9 仍保留 __sF 兼容符号。 */
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && (__ANDROID_API__ < 23)
+extern FILE __sF[];
+#undef stderr
+#define stderr (&__sF[2])
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>

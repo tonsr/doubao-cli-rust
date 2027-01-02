@@ -143,6 +143,20 @@ impl Hub {
         }
         let tmo = req.get("timeout").and_then(|x| x.as_u64()).unwrap_or(180);
         let meta = req.get("meta").cloned().unwrap_or(Value::Null);
+        // 选设备：selected_device_id 只改 body（让这条消息落到那台设备执行），不是 300 派活
+        let sel_dev = ["selected_device_id", "selected_device", "select_device_id", "selectdeviceid"]
+            .iter()
+            .find_map(|k| req.get(*k).and_then(|x| x.as_str()).map(|s| s.trim().to_string()))
+            .unwrap_or_default();
+        let sel_app = req
+            .get("selected_app_id")
+            .map(|x| {
+                x.as_str()
+                    .map(|s| s.trim().to_string())
+                    .or_else(|| x.as_i64().map(|n| n.to_string()))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
 
         {
             let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -202,7 +216,7 @@ impl Hub {
         let tx = tx.clone();
         let tag_thread = tag.clone();
         std::thread::spawn(move || {
-            hub.run(tag_thread, conv, text, hook, tmo, meta, tx);
+            hub.run(tag_thread, conv, text, hook, tmo, meta, sel_dev, sel_app, tx);
             let mut n = hub.inflight.lock().unwrap_or_else(|e| e.into_inner());
             *n = n.saturating_sub(1);
         });
@@ -210,10 +224,21 @@ impl Hub {
         (202, json!({"ok": true, "tag": tag, "queued": true}))
     }
 
-    fn run(&self, tag: String, conv: String, text: String, hook: String, tmo: u64, meta: Value, tx: Sender<Job>) {
+    fn run(
+        &self,
+        tag: String,
+        conv: String,
+        text: String,
+        hook: String,
+        tmo: u64,
+        meta: Value,
+        sel_dev: String,
+        sel_app: String,
+        tx: Sender<Job>,
+    ) {
         self.patch(&tag, |r| r.status = "running".into());
 
-        let (b, _mid) = svc::body_of(&conv, &text);
+        let (b, _mid) = svc::body_of_ex(&conv, &text, &sel_dev, &sel_app);
         let url = svc::completion_url(&svc::uuid4());
         let cookie = match svc::cookie_header() {
             Ok(c) => c,

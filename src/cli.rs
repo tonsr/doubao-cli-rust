@@ -28,7 +28,9 @@ pub fn print_usage(home: &str, sign: bool) {
     out.push_str("  history <会话id> [条数] [anchor] [方向] [raw]   拉历史\n");
     if sign {
         out.push_str("\n发消息与控制（要算 a_bogus，内嵌 QuickJS 提供）\n");
-        out.push_str("  send [--sessionid <id>] [-t 秒] '<文本>'  发一条消息并打印回复（不给会话 id 会新建，易触发验证）\n");
+        out.push_str("  send [--sessionid <id>] [--select-device <设备名|id>] [-t 秒] '<文本>'  发一条消息并打印回复\n");
+        out.push_str("                                  --select-device 只改 body 的 selected_device_id，让这条消息落到那台设备执行\n");
+        out.push_str("                                  （不给会话 id 会新建，易触发验证）\n");
         out.push_str("  send --device-name <设备名|id> [--session-name <会话名>] '<文本>'\n");
         out.push_str("                                  不自己跑：把这条 300 派给那台设备，让它用自己的 cookie 跑完一轮\n");
         out.push_str("                                  301 回执与正文摘要落在本机 devlink 日志（target 跑完才回）\n");
@@ -43,7 +45,14 @@ pub fn print_usage(home: &str, sign: bool) {
         out.push_str("      豆包 TV 就是这套：TV 只做 UI，发消息/传图/拿直链/拉历史全走这里。\n");
         out.push_str("      两层开关：监听=RT_API/RT_LISTEN（默认开）；放行=devlink/api.on 文件（默认关，改完不用重启）\n");
         out.push_str("  POST /sign                      {url,body}        → a_bogus\n");
-        out.push_str("  POST /send                      {conversation_id,text,timeout?=150,async?,images?}\n");
+        out.push_str("  POST /send                      {conversation_id,text,timeout?=150,async?,images?,screenshot?,selected_device_id?,selected_app_id?}\n");
+        out.push_str("                                  selected_device_id = 让这条消息落到那台设备执行（不派活，只改 body）；\n");
+        out.push_str("                                  给 device_name/device_id 才是 300 派活（对端自己跑一轮）\n");
+        out.push_str("                                  screenshot=true = 本机直接截屏(screencap -j, 1280x720 jpeg)\n");
+        out.push_str("                                    → 自动上传 → 作为 10052 图片块随消息发出，图由服务端模型读；\n");
+        out.push_str("                                    调用方不用下载回来，本地不留文件，只拿回文本答案\n");
+        out.push_str("                                    没有 screencap（Linux/非 Android）或上传失败时自动丢弃该参数，\n");
+        out.push_str("                                    按纯文本照发，响应里带 screenshot_skipped 说明\n");
         out.push_str("                                  conversation_id 要给已存在的会话 id，留空会新建（易触发验证）\n");
         out.push_str("  POST /upload                    {path}|{b64}     图片上传，拿 identifier\n");
         out.push_str("  POST /file_url                  {uri}             换可访问直链（main_url）\n");
@@ -56,10 +65,14 @@ pub fn print_usage(home: &str, sign: bool) {
         out.push_str("\n常见调用（同机 shell 直接跑，不需要 SDK）\n");
         out.push_str("  rt-poc-sign sessions 5                              # 先拿一个已存在的会话 id\n");
         out.push_str("  rt-poc-sign send --sessionid <id> \"今天几点下班\"     # 续到该会话里发\n");
+        out.push_str("  rt-poc-sign send --select-device 老登 \"系统占用\"     # 新会话 + 指定落到老登执行\n");
+        out.push_str("  rt-poc-sign send -s <id> --select-device <id> \"...\"  # 老会话里也指定设备\n");
         out.push_str("  rt-poc-sign send -s <id> -t 300 \"跑个长的\"           # -t 超时秒数，默认 180\n");
         out.push_str("  rt-poc-sign history <id> 20                          # 拉历史\n");
         out.push_str("  curl -s 127.0.0.1:8399/sessions?limit=5              # 同一件事走 HTTP\n");
         out.push_str("  curl -s -X POST 127.0.0.1:8399/send -d '{\"conversation_id\":\"<id>\",\"text\":\"hi\"}'\n");
+        out.push_str("  curl -s -X POST 127.0.0.1:8399/send -d '{\"conversation_id\":\"<id>\",\"text\":\"看下当前屏幕是什么界面\",\"screenshot\":true}'\n");
+        out.push_str("       ↑ 截屏看图一步到位：不需要先 /upload 再拼 images，也不会在本地落图\n");
         out.push_str("  curl -s -X POST 127.0.0.1:8399/sign -d '{\"url\":\"https://www.doubao.com/x\",\"body\":\"{}\"}'\n");
         out.push_str("  rt-poc-sign send --device-name 老登 --session-name 闲聊2 \"帮我看下磁盘\"\n");
         out.push_str("       ↑ 派给别的设备：本机只当控制端，那台设备用它自己的 cookie 跑完一轮再回 301\n");
@@ -190,6 +203,8 @@ pub fn dispatch(args: &[String], sign: bool) -> Option<i32> {
         let mut conv = String::new();
         let mut timeout = 180u64;
         let mut device = String::new();
+        let mut sdev = String::new();
+        let mut sapp = String::new();
         let mut sname = String::new();
         let mut i = 2;
         while i < a.len() {
@@ -212,6 +227,18 @@ pub fn dispatch(args: &[String], sign: bool) -> Option<i32> {
                         device = v.clone();
                     }
                 }
+                "--select-device" | "--selectdeviceid" | "--select-device-id" | "--sd" => {
+                    i += 1;
+                    if let Some(v) = a.get(i) {
+                        sdev = v.clone();
+                    }
+                }
+                "--select-app" | "--select-app-id" | "--sa" => {
+                    i += 1;
+                    if let Some(v) = a.get(i) {
+                        sapp = v.clone();
+                    }
+                }
                 "--timeout" | "-t" => {
                     i += 1;
                     if let Some(v) = a.get(i) {
@@ -231,6 +258,25 @@ pub fn dispatch(args: &[String], sign: bool) -> Option<i32> {
         if text.trim().is_empty() {
             eprintln!("send: 缺少消息内容。用法 `rt-poc-sign send --sessionid <id> \"文本\"`");
             return Some(2);
+        }
+        if !sdev.is_empty() {
+            // 选设备：只改 body 里的 selected_device_id，把这条消息落到那台设备执行（客户端"切设备"语义）
+            match crate::devlink::find_device(&sdev) {
+                Some((did, dname, online, _c, daid)) => {
+                    eprintln!("== 选设备：{dname} → {did}（app {daid}，online={online:?}）");
+                    std::env::set_var("RT_TARGET_DEVICE", &did);
+                    if sapp.is_empty() && daid > 0 {
+                        sapp = daid.to_string();
+                    }
+                }
+                None => {
+                    eprintln!("!! 设备表里没有「{sdev}」，先当成 device_id 原样用");
+                    std::env::set_var("RT_TARGET_DEVICE", &sdev);
+                }
+            }
+        }
+        if !sapp.is_empty() {
+            std::env::set_var("RT_TARGET_APP", &sapp);
         }
         if !device.is_empty() {
             // 派给别的设备：本机只当控制端，不动自己的会话

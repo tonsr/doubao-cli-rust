@@ -39,6 +39,49 @@ pub fn uuid4() -> String {
     )
 }
 
+/// 16 位十进制随机串：web 前端新建会话时 `local_conversation_id` 的格式是
+/// `local_<16位数字>`（实测 2026-12-28 抓包 `local_2458523511201828`），
+/// 传 uuid 会被服务端判非法，返回 710022004。
+/// 本机 web 身份的 device_id：必须和 completion_url 里 query 的 device_id 同源（web_device.txt），
+/// 否则 body 的 atp.local_device_id 与请求 URL 自称的 device_id 不一致，带 selected_device_id 时
+/// 服务端判参数非法（710020202）。真抓包里 atp.local_device_id == URL device_id == 7715015901381035556。
+fn local_web_dev() -> String {
+    let home = std::env::var("RT_HOME").unwrap_or_else(|_| ".".to_string());
+    let p = format!("{}/devlink/web_device.txt", home);
+    if let Ok(t) = std::fs::read_to_string(&p) {
+        let s = t.trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    let p2 = format!("{}/devlink/apiq.txt", home);
+    if let Ok(t) = std::fs::read_to_string(&p2) {
+        for kv in t.trim().split('&') {
+            if let Some(v) = kv.strip_prefix("device_id=") {
+                return v.trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// 本机 web 身份的 app id：与 completion_url 里的 aid 一致（497858），不要取 apiq 的设备 aid(1072024)
+fn local_web_aid() -> String {
+    "497858".to_string()
+}
+
+pub fn rand16() -> String {
+    let mut b = [0u8; 8];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut b);
+    }
+    let mut n: u64 = 0;
+    for x in b {
+        n = n.wrapping_mul(256).wrapping_add(x as u64);
+    }
+    format!("{:016}", n % 10_000_000_000_000_000)
+}
+
 pub fn cookie_header() -> Result<String, String> {
     // 优先吃"整条 raw cookie"（<RT_HOME>/doubao-svc/cookie_raw.txt，单行 `a=1; b=2`）：
     // 从真实浏览器抓包里抄下来的那份最全（含 msToken / user_token / odin_tt），
@@ -184,7 +227,12 @@ pub fn prehandle_body(
 
 /// 带图片附件的 body：图片块(10052)在前，文本块(10000)在后（与 web 前端实测一致）
 pub fn body_of_imgs(cid: &str, txt: &str, imgs: &[Value]) -> (String, String) {
-    let (bs, mid) = body_of(cid, txt);
+    body_of_imgs_ex(cid, txt, imgs, "", "")
+}
+
+/// 带设备选择：selected_device_id 直接放进 body（本机自己发，不是 300 派活）
+pub fn body_of_imgs_ex(cid: &str, txt: &str, imgs: &[Value], sdev: &str, sapp: &str) -> (String, String) {
+    let (bs, mid) = body_of_ex(cid, txt, sdev, sapp);
     if imgs.is_empty() {
         return (bs, mid);
     }
@@ -267,7 +315,7 @@ pub fn body_recall(cid: &str, txt: &str, mid: &str, bid: &str, create_ms: i64, u
     v.to_string()
 }
 
-pub fn body_of(cid: &str, txt: &str) -> (String, String) {
+pub fn body_of_ex(cid: &str, txt: &str, sdev: &str, sapp: &str) -> (String, String) {
     let mid = uuid4();
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -286,7 +334,7 @@ pub fn body_of(cid: &str, txt: &str) -> (String, String) {
                 drop_cid_key = true;
                 (String::new(), String::new())
             }
-            _ => (String::new(), uuid4()),
+            _ => (String::new(), format!("local_{}", rand16())),
         }
     } else {
         (cid.to_string(), String::new())
@@ -296,8 +344,10 @@ pub fn body_of(cid: &str, txt: &str) -> (String, String) {
             "conversation_id": cid_f,
             "local_conversation_id": lcid_f,
             "bot_id": BOT_ID,
-            "last_section_id": LAST_SECTION,
-            "last_message_index": LAST_MSG_INDEX,
+            // 新建会话（cid 空）不能带别的会话的历史指针：服务端会判会话状态不一致
+            // 直接返回 shark_admin verify(710022004)。老会话仍用固定指针。
+            "last_section_id": if cid.is_empty() { String::new() } else { LAST_SECTION.to_string() },
+            "last_message_index": if cid.is_empty() { Value::Null } else { json!(LAST_MSG_INDEX) },
             "local_permissions": [
                 {"permission_name": "ACCESS_COARSE_LOCATION", "status": 0},
                 {"permission_name": "ACCESS_FINE_LOCATION", "status": 0},
@@ -322,6 +372,8 @@ pub fn body_of(cid: &str, txt: &str) -> (String, String) {
         }],
         "option": {
             "send_message_scene": "", "create_time_ms": now_ms, "collect_id": "",
+            // 真抓包里这两个键恒存在（空串），缺了容易落到 invalid param
+            "shared_app_id": "", "shared_app_name": "",
             "is_audio": false, "answer_with_suggest": false, "agent_mode": 1, "tts_switch": false,
             "need_deep_think": 9, "click_clear_context": false, "from_suggest": false,
             "is_regen": false, "is_replace": false, "is_from_click_option": false,
@@ -342,12 +394,136 @@ pub fn body_of(cid: &str, txt: &str) -> (String, String) {
             "is_finish": "1", "commerce_credit_config_enable": "0"
         }
     });
+    // 新建会话：整段切到"新建"口径（照 2027-01-01 豆包TV debug 版真抓包）。
+    // 真值结论：新会话与老会话是同一档位（agent_mode=1 / need_deep_think=10002 /
+    // model_item_key="auto_tier_auto" / effort=8 / mode_id="3" / conversation_mode="2"），
+    // 区别只在 need_create_conversation=true + conversation_init_option/ext + client_meta 空指针。
+    // 2026-12-28 那套 agent_mode=2/need_deep_think=0/model_item_key="0"/effort=4 已过期，别再照抄。
+    // 选设备：RT_TARGET_DEVICE / RT_TARGET_APP（命令行 `--select-device` 会先把名字解析成 id 写进环境变量）。
+    // 新会话和老会话都要带 selected_device_id：2027-01-01 豆包TV debug 版真抓包里老会话同样是完整
+    // general_task_param + agent_task_param，只发极简 {"server_do_compare":true} 时消息落云端 vefaas 沙箱。
+    let sec = now_ms / 1000;
+        let mid2 = v
+            .get("messages")
+            .and_then(|x| x.as_array())
+            .and_then(|a| a.get(0))
+            .and_then(|m| m.get("local_message_id"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        // 设备既可由调用方显式给（命令行 --select-device / HTTP /send 的 selected_device_id），
+        // 也可由 RT_TARGET_DEVICE / RT_TARGET_APP 兜底
+        let tgt_dev = if sdev.trim().is_empty() {
+            std::env::var("RT_TARGET_DEVICE").unwrap_or_default().trim().to_string()
+        } else {
+            sdev.trim().to_string()
+        };
+        let tgt_app = if sapp.trim().is_empty() {
+            std::env::var("RT_TARGET_APP").unwrap_or_else(|_| "1072024".to_string())
+        } else {
+            sapp.trim().to_string()
+        };
+        let mut atp = json!({
+            "runtime_type": 1, "folder_name": "", "device_name": "", "workspace": "",
+            "local_app_id": local_web_aid(), "local_device_id": local_web_dev()
+        });
+        let mut ti = json!({
+            "schema_version": 1, "selected_device": {}, "agents_md": {"files": [], "state": 2},
+            "localConnectors": [], "project_context": {}
+        });
+        if !tgt_dev.is_empty() {
+            atp["selected_device_id"] = json!(tgt_dev);
+            // 2027-01-01 真抓包（/root/tv_new_body.json）里 atp.selected_app_id 是字符串 "1072024"；
+            // 传数字服务端判 710020202 common invalid param
+            atp["selected_app_id"] = json!(tgt_app.trim().to_string());
+            ti["selected_device"] = json!({
+                "app_id": tgt_app.parse::<i64>().unwrap_or(1072024),
+                "device_id": tgt_dev, "device_class": 2
+            });
+        }
+        let gtp = json!({
+            "action": 0, "thread_local_message_id": [mid2], "project_id": "",
+            "runtime_type": 1, "agent_task_param": atp,
+            "task_input_json": ti.to_string(), "server_do_compare": true
+        });
+        // 老会话（带 cid）也要带 selected_device_id，否则仍旧落云端沙箱
+        if !tgt_dev.is_empty() {
+            if let Some(opt) = v.get_mut("option").and_then(|x| x.as_object_mut()) {
+                opt.insert("general_task_param".into(), gtp.clone());
+            }
+            if let Some(ext) = v.get_mut("ext").and_then(|x| x.as_object_mut()) {
+                ext.insert("general_task_param".into(), json!(gtp.to_string()));
+            }
+        }
+        if cid.is_empty() {
+        if let Some(opt) = v.get_mut("option").and_then(|x| x.as_object_mut()) {
+            // 档位：照 2027-01-01 豆包TV debug 版真实抓包（新会话 need_create_conversation=true / cid 空）。
+            // 真值里新会话与老会话同档：agent_mode=1、need_deep_think=10002、
+            // model_item_key="auto_tier_auto"、reasoning_effort=8、mode_id="3"、conversation_mode="2"。
+            opt.insert("agent_mode".into(), json!(1));
+            opt.insert("need_deep_think".into(), json!(10002));
+            opt.insert(
+                "model_config".into(),
+                json!({"model_item_key": "auto_tier_auto", "model_extra_params": {}, "reasoning_effort": 8}),
+            );
+            opt.insert(
+                "conversation_init_option".into(),
+                json!({"project_id": "", "need_ack_conversation": true}),
+            );
+            opt.insert(
+                "conversation_init_ext".into(),
+                json!({
+                    "agent_task_param": atp.to_string(),
+                    "model_item_key": "auto_tier_auto",
+                    "reasoning_effort": "8",
+                    "mode_id": "3"
+                }),
+            );
+            opt.insert(
+                "recovery_option".into(),
+                json!({"is_recovery": false, "req_create_time_sec": sec, "append_sse_event_scene": 0}),
+            );
+            opt.insert("related_deleted_message_ids".into(), json!({}));
+            opt.insert("general_task_param".into(), gtp.clone());
+            opt.insert(
+                "aggregate_params".into(),
+                json!({
+                    "mention_skill_list": "[]", "mention_plugin_list": "[]", "mention_ext": "[{}]",
+                    "conversation_mode": "2", "mode_id": "3", "model_item_key": "auto_tier_auto",
+                    "agent_mode": "1", "reasoning_effort": "8", "provider_id": ""
+                }),
+            );
+            opt.insert("conversation_mode".into(), json!(2));
+        }
+        if let Some(ext) = v.get_mut("ext").and_then(|x| x.as_object_mut()) {
+            ext.insert("agent_mode".into(), json!("1"));
+            ext.insert("use_deep_think".into(), json!("10002"));
+            ext.insert("general_task_param".into(), json!(gtp.to_string()));
+            ext.insert(
+                "conversation_init_option".into(),
+                json!("{\"project_id\":\"\",\"need_ack_conversation\":true}"),
+            );
+            ext.insert("sub_conv_firstmet_type".into(), json!("1"));
+        }
+    }
     if drop_cid_key {
         if let Some(m) = v.get_mut("client_meta").and_then(|x| x.as_object_mut()) {
             m.remove("conversation_id");
         }
     }
-    (v.to_string(), mid)
+    // 调试：RT_DUMP_BODY=1 时把最终 body 落到 RT_HOME/last_body_<new|cid>.json，便于与真抓包逐字段 diff
+    let out = v.to_string();
+    if std::env::var("RT_DUMP_BODY").map(|x| !x.is_empty()).unwrap_or(false) {
+        let home = std::env::var("RT_HOME").unwrap_or_else(|_| ".".to_string());
+        let tag = if cid.is_empty() { "new".to_string() } else { cid.to_string() };
+        let _ = std::fs::write(format!("{}/last_body_{}.json", home, tag), &out);
+    }
+    (out, mid)
+}
+
+/// 不带设备选择的兼容入口（等价于不给 selected_device_id，走环境变量兜底）
+pub fn body_of(cid: &str, txt: &str) -> (String, String) {
+    body_of_ex(cid, txt, "", "")
 }
 
 /// 发给 qjs 签名线程的入参
@@ -529,6 +705,11 @@ pub fn send_sse(url: &str, body: &str, timeout_s: u64) -> Value {
 /// 带帧回调的版本:每解析出一帧合法 data 就交给 sink(异步通道用它落盘)
 pub fn send_sse_sink(url: &str, body: &str, timeout_s: u64, sink: &mut dyn FnMut(&str, &str)) -> Value {
     let t0 = std::time::Instant::now();
+    // RT_DUMP_SSE=1 时把每帧原始 data 落到 RT_HOME/sse_dump.log，用来核对文本抽取口径
+    let dump_on = std::env::var("RT_DUMP_SSE").map(|v| v != "0" && !v.is_empty()).unwrap_or(false);
+    if dump_on {
+        let _ = std::fs::remove_file(crate::platform::home().join("sse_dump.log"));
+    }
     let mut cmd = Command::new("curl");
     cmd.args(["--max-time", &timeout_s.to_string()]);
     cmd.args(curl_args(url, body, "text/event-stream", &[]));
@@ -582,10 +763,28 @@ pub fn send_sse_sink(url: &str, body: &str, timeout_s: u64, sink: &mut dyn FnMut
                         }
                     }
                     sink(&ev, &data);
+                    if dump_on {
+                        use std::io::Write;
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(crate::platform::home().join("sse_dump.log"))
+                        {
+                            let _ = writeln!(f, "### {}\n{}", ev, data);
+                        }
+                    }
                     last_data = data.chars().take(240).collect();
                     if ev == "STREAM_CHUNK" {
                         chunks += 1;
                         walk(&d, &mut texts, &mut mid);
+                    } else if ev == "CHUNK_DELTA" {
+                        // 服务端会在流中途切成这种精简增量事件，正文只放在顶层 text；
+                        // 不接这一段，长回答（尤其带图）会被截成半句
+                        if let Some(t) = d.get("text").and_then(|x| x.as_str()) {
+                            if !t.is_empty() {
+                                texts.push(t.to_string());
+                            }
+                        }
                     }
                 }
             } else {
@@ -643,6 +842,8 @@ pub fn send_sse_sink(url: &str, body: &str, timeout_s: u64, sink: &mut dyn FnMut
             o.insert("err".into(), json!("STREAM_ERROR"));
             o.insert("error_code".into(), e.get("error_code").cloned().unwrap_or(Value::Null));
             o.insert("detail".into(), json!(e.get("extra").map(|x| x.to_string()).unwrap_or_default()));
+            // 只有 error_code 判断不了原因，把错误帧原文一起带上（截断 2000 字）
+            o.insert("err_raw".into(), json!(e.to_string().chars().take(2000).collect::<String>()));
         }
     }
     if let Some(o) = out.as_object_mut() {
